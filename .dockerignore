@@ -1,0 +1,5 @@
+.git
+.github
+.venv
+.claude/worktrees
+**/__pycache__
