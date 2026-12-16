@@ -1,5 +1,4 @@
 """Windows compatibility of the hooks, checked on any OS by simulating the Windows branches."""
-import io
 import json
 import os
 import subprocess
