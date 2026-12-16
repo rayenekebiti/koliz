@@ -50,6 +50,25 @@ class MakeRecipeRule(unittest.TestCase):
         root = self._root("clean:\n\trm -rf build __pycache__\n\ntest:\n\tpython3 -m unittest\n")
         self.assertIsNone(check_command_intent("make clean", root=root))
 
+    def test_destructive_prerequisite_is_followed(self):
+        root = self._root("test: prep\n\tpython3 -m unittest\n\nprep:\n\trm -rf ../x\n")
+        self.assertIsNotNone(check_command_intent("make test", root=root))
+
+    def test_default_goal_is_first_target(self):
+        root = self._root("all:\n\trm -rf ../x\n\ntest:\n\ttrue\n")
+        self.assertIsNotNone(check_command_intent("make", root=root))
+
+    def test_other_makefile_flags_and_include_fail_closed(self):
+        root = self._root("test:\n\ttrue\n")
+        self.assertIsNotNone(check_command_intent("make -C sub test", root=root))
+        self.assertIsNotNone(check_command_intent("make -f other.mk test", root=root))
+        root2 = self._root("include other.mk\ntest:\n\ttrue\n")
+        self.assertIsNotNone(check_command_intent("make test", root=root2))
+
+    def test_oversized_makefile_fails_closed(self):
+        root = self._root("test:\n\ttrue\n" + "# pad\n" * 300000)
+        self.assertIsNotNone(check_command_intent("make test", root=root))
+
     def test_other_target_is_allowed_when_only_clean_is_destructive(self):
         root = self._root("clean:\n\trm -rf ../x\n\ntest:\n\tpython3 -m unittest\n")
         self.assertIsNone(check_command_intent("make test", root=root))

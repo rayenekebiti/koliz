@@ -1182,31 +1182,70 @@ _DESTRUCTIVE_RECIPE_RE = re.compile(
 )
 
 
+_MAKE_MAX_BYTES = 1_000_000
+_MAKE_UNSAFE_FLAG_RE = re.compile(r"^(?:-[a-zA-Z]*[fCI]\S*|--(?:file|makefile|directory|include-dir)\b.*)$")
+
+
 def _make_recipe_reason(command: str, root: str | None) -> str | None:
-    """Deny `make <target>` when that target's recipe contains destructive commands outside the repo."""
-    if not root or "make" not in command:
+    """Deny `make` when a reachable recipe is destructive, or when the makefile cannot be resolved (fail closed)."""
+    if not root or not re.search(r"\bmake\b", command):
         return None
-    mk = os.path.join(root, "Makefile")
+    mk = None
+    for name in ("GNUmakefile", "makefile", "Makefile"):
+        cand = os.path.join(root, name)
+        if os.path.lexists(cand):
+            mk = cand
+            break
+    if mk is None:
+        return None
+    real_root = os.path.realpath(root)
+    real_mk = os.path.realpath(mk)
+    if not real_mk.startswith(real_root + os.sep) or not os.path.isfile(real_mk):
+        return "make: Makefile is not a regular file inside the repo (fail-closed)"
     try:
-        with open(mk, encoding="utf-8", errors="replace") as handle:
-            lines = handle.read().splitlines()
-    except OSError:
-        return None
-    recipes: dict[str, list[str]] = {}
+        with open(real_mk, encoding="utf-8", errors="replace") as handle:
+            text = handle.read(_MAKE_MAX_BYTES + 1)
+    except OSError as exc:
+        return f"make: cannot read Makefile (fail-closed): {exc}"
+    if len(text) > _MAKE_MAX_BYTES:
+        return "make: Makefile too large to inspect (fail-closed)"
+
+    graph: dict[str, tuple[list[str], list[str]]] = {}  # target -> (prereqs, recipe lines)
+    first_target = None
     current: list[str] | None = None
-    for line in lines:
+    for line in text.replace("\\\n", " ").splitlines():
+        if re.match(r"\s*-?s?include\b", line):
+            return "make: Makefile uses include (cannot inspect fully; fail-closed)"
         if line.startswith("\t") and current is not None:
             current.append(line.strip())
-        elif ":" in line and not line.startswith(("#", " ")):
-            current = []
-            for name in line.split(":", 1)[0].split():
-                recipes[name] = current
+        elif ":" in line and not line.startswith(("#", " ")) and "=" not in line.split(":", 1)[0]:
+            head, _, tail = line.partition(":")
+            prereqs = tail.split(";", 1)[0].replace(":", " ").split()
+            inline = [tail.split(";", 1)[1].strip()] if ";" in tail else []
+            recipe: list[str] = list(inline)
+            current = recipe
+            for name in head.split():
+                graph[name] = (prereqs, recipe)
+                if first_target is None and not name.startswith("."):
+                    first_target = name
         else:
             current = None
+
     for match in _MAKE_CMD_RE.finditer(command):
-        targets = [t for t in match.group(1).split() if not t.startswith("-") and "=" not in t] or ["all"]
-        for target in targets:
-            for recipe_line in recipes.get(target, []):
+        args = match.group(1).split()
+        if any(_MAKE_UNSAFE_FLAG_RE.match(a) for a in args):
+            return "make: -f/-C/-I/--file/--directory cannot be inspected (fail-closed)"
+        targets = [t for t in args if not t.startswith("-") and "=" not in t] or ([first_target] if first_target else [])
+        seen: set[str] = set()
+        stack = list(targets)
+        while stack:
+            target = stack.pop()
+            if target in seen or target not in graph:
+                continue
+            seen.add(target)
+            prereqs, recipe = graph[target]
+            stack.extend(prereqs)
+            for recipe_line in recipe:
                 if _DESTRUCTIVE_RECIPE_RE.search(recipe_line):
                     return f"make target '{target}' runs a destructive command outside the repo: {recipe_line!r}"
     return None
