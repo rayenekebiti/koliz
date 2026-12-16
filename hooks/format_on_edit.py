@@ -103,7 +103,22 @@ def ruff_configured(root):
         return False
 
 
+_BATCH_UNSAFE = frozenset('&|<>^%!"()\r\n\x00')
+
+
 def command_for(path, root):
+    """The formatter command for ``path``, or None.
+
+    On Windows a ``.cmd`` or ``.bat`` launcher is run by cmd.exe, which interprets metacharacters in its
+    arguments, so such a launcher is skipped for any file name that contains one (BatBadBut).
+    """
+    found = _command_for(path, root)
+    if found and IS_WINDOWS and found[0].lower().endswith((".cmd", ".bat")) and _BATCH_UNSAFE.intersection(path):
+        return None
+    return found
+
+
+def _command_for(path, root):
     ext = os.path.splitext(path)[1].lower()
     here = os.path.dirname(path)
     if ext in PRETTIER_EXTS:

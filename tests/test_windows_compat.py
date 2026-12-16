@@ -45,6 +45,24 @@ class FormatOnEditWindows(unittest.TestCase):
         self.assertEqual(found, os.path.join("/p", ".venv", "bin", "ruff"))
 
 
+class BatchLauncherInjection(unittest.TestCase):
+    def _command(self, path, windows):
+        launcher = ["C:\\proj\\node_modules\\.bin\\prettier.cmd", "--write", path]
+        with mock.patch.object(format_on_edit, "IS_WINDOWS", windows), \
+                mock.patch.object(format_on_edit, "_command_for", return_value=launcher):
+            return format_on_edit.command_for(path, "C:\\proj")
+
+    def test_cmd_launcher_skipped_for_metacharacter_file_names(self):
+        for name in ("a&calc.js", "a|b.js", "a%PATH%.js", 'a"b.js', "a^b.js", "a(b).js", "a!b.js"):
+            self.assertIsNone(self._command("C:\\proj\\" + name, True), name)
+
+    def test_cmd_launcher_allowed_for_plain_file_names(self):
+        self.assertIsNotNone(self._command("C:\\proj\\src\\app.js", True))
+
+    def test_posix_is_unaffected(self):
+        self.assertIsNotNone(self._command("/p/a&b.js", False))
+
+
 class HooksReadUtf8Stdin(unittest.TestCase):
     def test_non_ascii_path_survives_a_cp1252_default_encoding(self):
         """The guards must decode stdin as UTF-8 even where the console default is not."""
