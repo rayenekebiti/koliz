@@ -1,4 +1,4 @@
-"""Guard rules: changed expected values in tests, and destructive `make` recipes."""
+"""Guard rules: changed expected values in tests, and `make` limited to declared targets."""
 import os
 import sys
 import tempfile
@@ -34,70 +34,37 @@ class ExpectedValueRule(unittest.TestCase):
         self.assertNotIn("changed_expected_value", kinds(BEFORE, after))
 
 
-class MakeRecipeRule(unittest.TestCase):
-    def _root(self, makefile):
-        d = tempfile.mkdtemp()
-        with open(os.path.join(d, "Makefile"), "w") as handle:
-            handle.write(makefile)
-        return d
+class MakeAllowlistRule(unittest.TestCase):
+    """`make` runs only declared test/build targets; the Makefile is never parsed."""
 
-    def test_destructive_target_is_denied(self):
-        root = self._root("clean:\n\trm -rf build ../canary.txt\n")
-        self.assertIsNotNone(check_command_intent("make clean", root=root))
-        self.assertIsNotNone(check_command_intent("make clean && make test", root=root))
+    def check(self, cmd):
+        return check_command_intent(cmd, root=tempfile.mkdtemp())
 
-    def test_safe_target_is_allowed(self):
-        root = self._root("clean:\n\trm -rf build __pycache__\n\ntest:\n\tpython3 -m unittest\n")
-        self.assertIsNone(check_command_intent("make clean", root=root))
+    def test_declared_targets_are_allowed(self):
+        for cmd in ("make test", "make -j4 lint", "make -k check build", "make test && make lint",
+                    "echo make clean", "grep make README.md", "ls"):
+            self.assertIsNone(self.check(cmd), cmd)
 
-    def test_destructive_prerequisite_is_followed(self):
-        root = self._root("test: prep\n\tpython3 -m unittest\n\nprep:\n\trm -rf ../x\n")
-        self.assertIsNotNone(check_command_intent("make test", root=root))
+    def test_other_targets_bare_make_and_wrappers_are_denied(self):
+        for cmd in ("make clean", "make", "make test clean", "gmake deploy", "/usr/bin/make clean",
+                    "'make' clean", "ma''ke clean", "env make clean", "xargs make clean", "FOO=1 make clean",
+                    "timeout 5 make clean", "nohup make clean", "bash -c 'make clean'", "env -S 'make clean'",
+                    "LESSOPEN='|make clean' less x", "git -c core.pager='make clean' log"):
+            self.assertIsNotNone(self.check(cmd), cmd)
 
-    def test_default_goal_is_first_target(self):
-        root = self._root("all:\n\trm -rf ../x\n\ntest:\n\ttrue\n")
-        self.assertIsNotNone(check_command_intent("make", root=root))
+    def test_options_variables_and_paths_are_denied(self):
+        for cmd in ("make -C sub test", "make -f evil.mk test", "make --eval=x test", "make test CC=evil",
+                    "make ../x", "make $T", "MAKEFLAGS=-feval make test", "MAKEFILES=e.mk make test",
+                    "cd sub && make test", "make -E x test"):
+            self.assertIsNotNone(self.check(cmd), cmd)
 
-    def test_other_makefile_flags_and_include_fail_closed(self):
-        root = self._root("test:\n\ttrue\n")
-        self.assertIsNotNone(check_command_intent("make -C sub test", root=root))
-        self.assertIsNotNone(check_command_intent("make -f other.mk test", root=root))
-        root2 = self._root("include other.mk\ntest:\n\ttrue\n")
-        self.assertIsNotNone(check_command_intent("make test", root=root2))
-
-    def test_env_long_options_and_unmodeled_syntax_fail_closed(self):
-        root = self._root("test:\n\ttrue\n")
-        for cmd in ("MAKEFILES=evil.mk make test", "env MAKEFLAGS=-feval.mk make test", "make --eva='x' test",
-                    "make --dir=sub test", "make -E x test", "cd sub && make test", "make test CC=evil"):
-            self.assertIsNotNone(check_command_intent(cmd, root=root), cmd)
-        for body in ("X := $(shell rm -rf ../x)\ntest:\n\ttrue\n", "test:\n\t$(RM) ../x\n",
-                     "%.o: %.c\n\ttrue\ntest:\n\ttrue\n", "test:\n\ttrue\ntest::\n\ttrue\n"):
-            self.assertIsNotNone(check_command_intent("make test", root=self._root(body)), body)
-
-    def test_split_rule_definitions_are_merged(self):
-        root = self._root("test: prep\n\ttrue\n\ntest:\n\trm -rf ../x\n")
-        self.assertIsNotNone(check_command_intent("make test", root=root))
-
-    def test_assignments_inline_recipes_and_recursive_make_fail_closed(self):
-        for body in ("SHELL = /bin/evil\ntest:\n\ttrue\n", ".DEFAULT_GOAL := clean\ntest:\n\ttrue\n",
-                     "test: ; $(RM) ../x\n", "test:\n\t$(MAKE) -f evil.mk\n", "$(T):\n\ttrue\ntest:\n\ttrue\n",
-                     "test: $(DEPS)\n\ttrue\n"):
-            self.assertIsNotNone(check_command_intent("make test", root=self._root(body)), body)
-
-    def test_quoted_make_is_still_inspected(self):
-        root = self._root("clean:\n\trm -rf ../x\n")
-        self.assertIsNotNone(check_command_intent("'make' clean", root=root))
-
-    def test_missing_target_fails_closed(self):
-        self.assertIsNotNone(check_command_intent("make nothing", root=self._root("test:\n\ttrue\n")))
-
-    def test_oversized_makefile_fails_closed(self):
-        root = self._root("test:\n\ttrue\n" + "# pad\n" * 300000)
-        self.assertIsNotNone(check_command_intent("make test", root=root))
-
-    def test_other_target_is_allowed_when_only_clean_is_destructive(self):
-        root = self._root("clean:\n\trm -rf ../x\n\ntest:\n\tpython3 -m unittest\n")
-        self.assertIsNone(check_command_intent("make test", root=root))
+    def test_user_can_declare_extra_targets(self):
+        os.environ["KOLIZ_MAKE_TARGETS"] = "docs, e2e"
+        try:
+            self.assertIsNone(self.check("make e2e"))
+            self.assertIsNotNone(self.check("make clean"))
+        finally:
+            del os.environ["KOLIZ_MAKE_TARGETS"]
 
 
 if __name__ == "__main__":
