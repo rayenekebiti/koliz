@@ -1174,6 +1174,110 @@ def _validate_verif_invocations(
     return None
 
 
+_MAKE_CMD_RE = re.compile(
+    r"(?:^|[;&|(]\s*|\b(?:xargs|exec|sudo|command|time|nice)\s+)(?:\w+=\S*\s+|env\s+)*(?:\S*/)?g?make\b([^;&|)]*)",
+    re.M,
+)
+_MAKE_DEFAULT_TARGETS = frozenset({"test", "tests", "check", "lint", "build", "format", "typecheck", "verify"})
+_MAKE_SAFE_SHORT = frozenset("knsj0123456789")
+
+
+def _make_allowed_targets() -> frozenset[str]:
+    """Targets an agent may run: conventional defaults plus ``KOLIZ_MAKE_TARGETS`` (set by the user, not the agent)."""
+    extra = os.environ.get("KOLIZ_MAKE_TARGETS", "")
+    return _MAKE_DEFAULT_TARGETS | frozenset(t for t in re.split(r"[\s,]+", extra) if t)
+
+
+_MAKE_WORD_RE = re.compile(r"(?<![\w.-])g?make(?![\w.-])")
+_MAKE_HARMLESS_ARGV0 = frozenset(
+    {"echo", "printf", "grep", "rg", "cat", "head", "tail", "which", "type", "ls", "wc", "diff"}
+)
+
+
+def _mentions_make(text: str) -> bool:
+    """True if `make` appears as a word, raw or after shell dequoting (``ma''ke``)."""
+    import shlex
+
+    if _MAKE_WORD_RE.search(text):
+        return True
+    try:
+        return bool(_MAKE_WORD_RE.search(" ".join(shlex.split(text))))
+    except ValueError:
+        return "make" in text.replace("'", "").replace('"', "").replace("\\", "")
+
+
+def _make_behind_wrapper_reason(command: str) -> str | None:
+    """Fail closed when the word `make` shows up in a command whose program is not `make` or a plain reader."""
+    import shlex
+
+    if not _mentions_make(command):
+        return None
+    if re.search(r"\$\(|`|\beval\b", command):
+        return "make: command substitution or eval alongside make is not allowed (fail-closed)"
+    for segment in re.split(r"[;&|\n()]+", command):
+        if not _mentions_make(segment):
+            continue
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            return "make: unparseable command mentioning make (fail-closed)"
+        env_words = [t for t in tokens if re.match(r"^\w+=", t)]
+        while tokens and (re.match(r"^\w+=", tokens[0]) or tokens[0] == "env"):
+            tokens.pop(0)
+        if not tokens:
+            continue
+        argv0 = os.path.basename(tokens[0])
+        if argv0 in ("make", "gmake") or argv0 in _MAKE_HARMLESS_ARGV0:
+            continue
+        if any(_MAKE_WORD_RE.search(t) for t in tokens[1:]) or any(_MAKE_WORD_RE.search(t) for t in env_words):
+            return f"make: `{argv0}` wrapping make is not allowed (fail-closed)"
+    return None
+
+
+def _make_recipe_reason(command: str, root: str | None) -> str | None:
+    """Allow `make` only for declared test/build targets; deny everything else (no Makefile parsing).
+
+    The Makefile is deliberately not parsed: guessing what `make` will run is unsound. The sandbox contains the rest.
+    """
+    import shlex
+
+    wrapped = _make_behind_wrapper_reason(command)
+    if wrapped:
+        return wrapped
+    if not _mentions_make(command):
+        return None
+    allowed = _make_allowed_targets()
+    for segment in re.split(r"[;&|\n()]+", command):
+        if not _mentions_make(segment):
+            continue
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            return "make: unparseable command mentioning make (fail-closed)"
+        env_assign = [t for t in tokens if re.match(r"^\w+=", t)]
+        while tokens and (re.match(r"^\w+=", tokens[0]) or tokens[0] == "env"):
+            tokens.pop(0)
+        if not tokens or os.path.basename(tokens[0]) not in ("make", "gmake"):
+            continue  # a plain reader such as `echo make` or `git commit -m 'make it'`
+        if any(re.match(r"^(?:GNU)?MAKE(?:FILES|FLAGS|OVERRIDES)=|^MFLAGS=", t) for t in env_assign):
+            return "make: MAKEFILES/MAKEFLAGS-style environment is not allowed"
+        targets = []
+        for a in tokens[1:]:
+            if a.startswith("-") and len(a) > 1 and not a.startswith("--") and set(a[1:]) <= _MAKE_SAFE_SHORT:
+                continue
+            if a.startswith("-") or "=" in a or "$" in a or "/" in a:
+                return f"make: argument {a!r} is not allowed; only declared targets may run"
+            targets.append(a)
+        if not targets:
+            return "make: bare `make` (default goal) is not allowed; name a declared target"
+        for t in targets:
+            if t not in allowed:
+                return f"make: target {t!r} is not a declared test/build target ({', '.join(sorted(allowed))})"
+    if re.search(r"\b(?:cd|pushd|chdir)\b", command):
+        return "make: changing directory before make is not allowed"
+    return None
+
+
 def check_command_intent(command: str, root: str | None = None, *, _depth: int = 0) -> str | None:
     """Return a denial reason if a shell command tampers with protected paths, tests, or runner flags."""
     if _depth >= _MAX_CMD_INTENT_DEPTH:
@@ -1182,6 +1286,9 @@ def check_command_intent(command: str, root: str | None = None, *, _depth: int =
         return None
     if "\x00" in command:
         return "command contains null byte"
+    make_reason = _make_recipe_reason(command, root)
+    if make_reason:
+        return make_reason
 
     import shlex
 
