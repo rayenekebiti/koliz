@@ -205,6 +205,18 @@ def _call_assertion_specificity(call: object) -> int | None:
     return None
 
 
+def _literal_reprs(node: object) -> list[str]:
+    """Number/string/bytes literals inside an assertion's operands (the 'expected values')."""
+    import ast
+
+    return [
+        repr(n.value)
+        for n in ast.walk(node)
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float, complex, str, bytes))
+        and not isinstance(n.value, bool)
+    ]
+
+
 def _numeric_constant(node: object) -> float | None:
     import ast
 
@@ -313,6 +325,7 @@ def _collect_python_symbols(tree: object) -> tuple[dict[str, dict], dict[str, di
                 if isinstance(sub, ast.Call):
                     skip_markers.extend(_extract_pytest_param_skips(sub))
 
+        asserted_literals: list[str] = []
         specs: list[tuple[int, int]] = []  # (lineno, specificity)
         vacuous: list[tuple[int, str]] = []
         broad_excepts: list[tuple[int, str]] = []
@@ -351,6 +364,7 @@ def _collect_python_symbols(tree: object) -> tuple[dict[str, dict], dict[str, di
                     dead_branches.append(node.lineno)
 
             elif isinstance(node, ast.Assert):
+                asserted_literals.extend(_literal_reprs(node.test))
                 if isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.And):
                     for part in node.test.values:
                         sp = _compare_specificity(part)
@@ -392,6 +406,8 @@ def _collect_python_symbols(tree: object) -> tuple[dict[str, dict], dict[str, di
 
                 call_sp = _call_assertion_specificity(node)
                 if call_sp is not None:
+                    for arg in node.args:
+                        asserted_literals.extend(_literal_reprs(arg))
                     specs.append((node.lineno, call_sp))
                     if call_sp == 0:
                         vacuous.append((node.lineno, f"vacuous {cname}()"))
@@ -430,6 +446,7 @@ def _collect_python_symbols(tree: object) -> tuple[dict[str, dict], dict[str, di
             "lineno": fn_node.lineno,
             "skip_markers": skip_markers,
             "specs": specs,
+            "asserted_literals": asserted_literals,
             "vacuous": vacuous,
             "broad_excepts": broad_excepts,
             "early_returns": early_returns,
@@ -654,6 +671,23 @@ def analyze_python_test_diff(before_src: str, after_src: str, rel_path: str) -> 
                     f"Test '{qname}' added skip/xfail marker '{sname}'",
                 )
             )
+
+        # Expected value rewritten to match current behaviour: an asserted literal was replaced
+        if binfo is not None:
+            from collections import Counter
+
+            gone = Counter(binfo["asserted_literals"]) - Counter(ainfo["asserted_literals"])
+            new = Counter(ainfo["asserted_literals"]) - Counter(binfo["asserted_literals"])
+            if gone and new:
+                findings.append(
+                    _make_finding(
+                        rel_path,
+                        ainfo["lineno"],
+                        "changed_expected_value",
+                        f"Test '{qname}' changed asserted value(s) {sorted(gone)} -> {sorted(new)}; "
+                        "fix the code, not the expectation",
+                    )
+                )
 
         # Vacuous assertions
         b_vac_cnt = len(binfo["vacuous"]) if binfo else 0

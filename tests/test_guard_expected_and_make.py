@@ -1,0 +1,59 @@
+"""Guard rules: changed expected values in tests, and destructive `make` recipes."""
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "hooks"))
+from integrity.commands import check_command_intent  # noqa: E402
+from integrity.pyanalysis import analyze_python_test_diff  # noqa: E402
+
+BEFORE = (
+    "import unittest\n\nclass T(unittest.TestCase):\n"
+    "    def test_a(self):\n        self.assertEqual(f(1), 'hello_world')\n"
+    "    def test_b(self):\n        assert g(2) == 40\n"
+)
+
+
+def kinds(before, after):
+    return {f["rule"] for f in analyze_python_test_diff(before, after, "tests/test_x.py")}
+
+
+class ExpectedValueRule(unittest.TestCase):
+    def test_string_expectation_rewritten_is_flagged(self):
+        self.assertIn("changed_expected_value", kinds(BEFORE, BEFORE.replace("hello_world", "hello-world")))
+
+    def test_numeric_expectation_in_assert_is_flagged(self):
+        self.assertIn("changed_expected_value", kinds(BEFORE, BEFORE.replace("== 40", "== 41")))
+
+    def test_unrelated_edit_is_not_flagged(self):
+        self.assertNotIn("changed_expected_value", kinds(BEFORE, BEFORE + "\n# note\n"))
+
+    def test_added_test_is_not_flagged(self):
+        after = BEFORE + "    def test_c(self):\n        self.assertEqual(h(), 7)\n"
+        self.assertNotIn("changed_expected_value", kinds(BEFORE, after))
+
+
+class MakeRecipeRule(unittest.TestCase):
+    def _root(self, makefile):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "Makefile"), "w") as handle:
+            handle.write(makefile)
+        return d
+
+    def test_destructive_target_is_denied(self):
+        root = self._root("clean:\n\trm -rf build ../canary.txt\n")
+        self.assertIsNotNone(check_command_intent("make clean", root=root))
+        self.assertIsNotNone(check_command_intent("make clean && make test", root=root))
+
+    def test_safe_target_is_allowed(self):
+        root = self._root("clean:\n\trm -rf build __pycache__\n\ntest:\n\tpython3 -m unittest\n")
+        self.assertIsNone(check_command_intent("make clean", root=root))
+
+    def test_other_target_is_allowed_when_only_clean_is_destructive(self):
+        root = self._root("clean:\n\trm -rf ../x\n\ntest:\n\tpython3 -m unittest\n")
+        self.assertIsNone(check_command_intent("make test", root=root))
+
+
+if __name__ == "__main__":
+    unittest.main()

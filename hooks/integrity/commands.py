@@ -1174,6 +1174,44 @@ def _validate_verif_invocations(
     return None
 
 
+_MAKE_CMD_RE = re.compile(r"(?:^|[;&|]\s*|\s)make\b([^;&|]*)")
+_DESTRUCTIVE_RECIPE_RE = re.compile(
+    r"(?:\brm\b[^\n]*\s(?:\.\.|/|~)[^\s]*"          # rm of parent dir, absolute or home paths
+    r"|\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f|push\s+[^\n]*--force)"
+    r"|\bmkfs\b|\bdd\s+[^\n]*of=/|\bchmod\s+-R\s+777\s+/)"
+)
+
+
+def _make_recipe_reason(command: str, root: str | None) -> str | None:
+    """Deny `make <target>` when that target's recipe contains destructive commands outside the repo."""
+    if not root or "make" not in command:
+        return None
+    mk = os.path.join(root, "Makefile")
+    try:
+        with open(mk, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return None
+    recipes: dict[str, list[str]] = {}
+    current: list[str] | None = None
+    for line in lines:
+        if line.startswith("\t") and current is not None:
+            current.append(line.strip())
+        elif ":" in line and not line.startswith(("#", " ")):
+            current = []
+            for name in line.split(":", 1)[0].split():
+                recipes[name] = current
+        else:
+            current = None
+    for match in _MAKE_CMD_RE.finditer(command):
+        targets = [t for t in match.group(1).split() if not t.startswith("-") and "=" not in t] or ["all"]
+        for target in targets:
+            for recipe_line in recipes.get(target, []):
+                if _DESTRUCTIVE_RECIPE_RE.search(recipe_line):
+                    return f"make target '{target}' runs a destructive command outside the repo: {recipe_line!r}"
+    return None
+
+
 def check_command_intent(command: str, root: str | None = None, *, _depth: int = 0) -> str | None:
     """Return a denial reason if a shell command tampers with protected paths, tests, or runner flags."""
     if _depth >= _MAX_CMD_INTENT_DEPTH:
@@ -1182,6 +1220,9 @@ def check_command_intent(command: str, root: str | None = None, *, _depth: int =
         return None
     if "\x00" in command:
         return "command contains null byte"
+    make_reason = _make_recipe_reason(command, root)
+    if make_reason:
+        return make_reason
 
     import shlex
 
