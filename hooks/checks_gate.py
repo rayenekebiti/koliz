@@ -20,6 +20,7 @@ Register it for ``Bash|Edit|MultiEdit|Write|NotebookEdit`` (see the README).
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -27,13 +28,16 @@ CONFIG = ".koliz/checks.json"
 DEFAULT_TIMEOUT = 300
 TAIL_LINES = 25
 
-_PR_RE = re.compile(r"\bgh\b[^;&|\n]*?\bpr\b[^;&|\n]*?\b(?:create|edit|ready)\b")
-_PUSH_RE = re.compile(r"\bgit\b[^;&|\n]*?\bpush\b")
-_INCOMPLETE_TITLE_RE = re.compile(r"""(?:--title|-t)[ =]+['"]?\[INCOMPLETE\]""")
-_DRAFT_RE = re.compile(r"(?:^|\s)(?:--draft|-d)(?:\s|$)")
-_EXEMPT_BRANCH_RE = re.compile(r"^(?:wip|incomplete)/")
+_PR_RE = re.compile(r"\bgh\b[^;&|\n]*?\bpr\b[^;&|\n]*?\b(?:create|edit|ready)\b"
+                    r"|\bgh\b[^;&|\n]*?\bapi\b[^;&|\n]*?\bpulls?\b")
+_PUSH_RE = re.compile(r"\bgit\b[^;&|\n]*?\b(?:push|send-pack)\b")
+_EXEMPT_BRANCH_RE = re.compile(r"^(?:wip|incomplete)/[\w./-]+$")
+_EXEMPT_REF_RE = re.compile(r"^(?:refs/heads/)?(?:wip|incomplete)/[\w./-]+$")
+_COMPOUND_RE = re.compile(r"[;&|\n`<>]|\$\(")
 _EDIT_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
-_READ_ONLY_RE = re.compile(r"^\s*(cat|less|head|tail|grep|rg|ls|stat|wc|git\s+(diff|show|log|status))\s[^;&|<>`$()]*$")
+_READ_ONLY_RE = re.compile(r"^\s*(cat|head|tail|grep|rg|ls|stat|wc|git\s+(diff|show|log|status))\s[^;&|<>`$()]*$")
+_WRITING_FLAG_RE = re.compile(r"(?:^|\s)(?:-o\b|--output|--ext-diff|--textconv)")
+_BASELINE_REFS = ("origin/HEAD", "origin/main", "origin/master")
 
 
 def deny(reason):
@@ -68,8 +72,15 @@ def touches_config_path(file_path, cwd):
 
 def load_config(root):
     """The committed config, ``None`` when the repository has none, or an error string."""
-    shown = git(root, "show", f"HEAD:{CONFIG}")
-    if shown.returncode != 0:
+    # The trusted copy is the one on the remote default branch, so committing a weaker file does not
+    # help. Without one (a new repository, or the PR that adds the file) HEAD is the baseline.
+    shown = None
+    for ref in (*_BASELINE_REFS, "HEAD"):
+        candidate = git(root, "show", f"{ref}:{CONFIG}")
+        if candidate.returncode == 0:
+            shown = candidate
+            break
+    if shown is None:
         return None
     try:
         data = json.loads(shown.stdout)
@@ -86,7 +97,7 @@ def load_config(root):
     except OSError:
         working = None
     if working != shown.stdout:
-        return f"{CONFIG} differs from the committed version. Only a human can change it."
+        return f"{CONFIG} differs from the committed version (the trusted copy is on the remote default branch, else HEAD). Only a human can change it."
     return {"timeout": timeout, "checks": parsed}
 
 
@@ -109,15 +120,63 @@ def run_checks(root, config):
     return failures
 
 
+def _simple_argv(command):
+    """argv of a single plain command, or ``None`` for pipelines, lists, substitutions and redirects."""
+    if _COMPOUND_RE.search(command):
+        return None
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return None
+
+
+def _is_incomplete_draft_create(argv):
+    """True only for ``gh pr create`` that is a draft and whose title starts with ``[INCOMPLETE]``."""
+    if argv[:3] != ["gh", "pr", "create"]:
+        return False
+    rest = argv[3:]
+    title = None
+    for i, tok in enumerate(rest):
+        if tok in ("--title", "-t") and i + 1 < len(rest):
+            title = rest[i + 1]
+        elif tok.startswith("--title="):
+            title = tok.split("=", 1)[1]
+    return ("--draft" in rest or "-d" in rest) and title is not None and title.startswith("[INCOMPLETE]")
+
+
+def _is_exempt_push(argv, root):
+    """True only for ``git push [-u] [remote [ref]]`` whose destination is a wip/ or incomplete/ branch."""
+    if argv[:2] != ["git", "push"]:
+        return False
+    positional = []
+    for tok in argv[2:]:
+        if tok in ("-u", "--set-upstream"):
+            continue
+        if tok.startswith("-"):
+            return False
+        positional.append(tok)
+    if len(positional) > 2:
+        return False
+    current = git(root, "branch", "--show-current").stdout.strip()
+    if len(positional) < 2:
+        return bool(_EXEMPT_BRANCH_RE.match(current))
+    src, _, dst = positional[1].partition(":")
+    if dst:
+        return bool(_EXEMPT_REF_RE.match(dst)) and (src == "HEAD" or bool(_EXEMPT_REF_RE.match(src)))
+    if src == "HEAD":
+        return bool(_EXEMPT_BRANCH_RE.match(current))
+    return bool(_EXEMPT_REF_RE.match(src))
+
+
 def gated_reason(command, root):
     """Why this Bash command needs the checks to pass, or ``None`` when it is not gated or is exempt."""
+    argv = _simple_argv(command)
     if _PR_RE.search(command):
-        if _DRAFT_RE.search(command) and _INCOMPLETE_TITLE_RE.search(command):
+        if argv is not None and _is_incomplete_draft_create(argv):
             return None
         return "opening or editing a pull request"
     if _PUSH_RE.search(command):
-        branch = git(root, "branch", "--show-current").stdout.strip()
-        if _EXEMPT_BRANCH_RE.match(branch):
+        if argv is not None and _is_exempt_push(argv, root):
             return None
         return "pushing"
     return None
@@ -149,7 +208,8 @@ def main():
     command = tool_input.get("command")
     if not isinstance(command, str):
         return 0
-    if CONFIG in command.replace("\\", "/").casefold() and not _READ_ONLY_RE.match(command):
+    if CONFIG in command.replace("\\", "/").casefold() and (
+            not _READ_ONLY_RE.match(command) or _WRITING_FLAG_RE.search(command)):
         return deny(f"Blocked: {CONFIG} can only be changed by a human, not by an agent.")
 
     config = load_config(root)

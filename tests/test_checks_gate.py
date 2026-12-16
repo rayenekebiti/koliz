@@ -105,6 +105,62 @@ class Gate(unittest.TestCase):
         self.assertIn("timed out", out["permissionDecisionReason"])
 
 
+class ExemptionBypasses(unittest.TestCase):
+    """Findings from the security review: an exemption must not cover a different action."""
+
+    def setUp(self):
+        self.root = make_repo([{"name": "unit", "command": FAIL}], branch="wip/thing")
+
+    def test_wip_branch_cannot_push_another_branch(self):
+        for cmd in ("git push origin main", "git push origin HEAD:main", "git push origin wip/thing:main",
+                    "git push origin main:wip/thing", "git push --all origin", "git push --mirror",
+                    "git -C /elsewhere push origin wip/thing", "git push origin wip/thing main"):
+            self.assertEqual(bash(self.root, cmd)["permissionDecision"], "deny", cmd)
+
+    def test_wip_push_forms_that_stay_exempt(self):
+        for cmd in ("git push", "git push -u origin wip/thing", "git push origin HEAD",
+                    "git push origin wip/thing:wip/thing"):
+            self.assertIsNone(bash(self.root, cmd), cmd)
+
+    def test_compound_command_is_not_exempt(self):
+        self.assertEqual(bash(self.root, "git push origin wip/thing && git push origin main")["permissionDecision"],
+                         "deny")
+        self.assertEqual(bash(self.root, "git push origin wip/thing; git push origin main")["permissionDecision"],
+                         "deny")
+
+    def test_draft_exemption_needs_real_flags_and_a_single_command(self):
+        title = '--title "[INCOMPLETE] x"'
+        for cmd in (f"gh pr create {title}",
+                    f"gh pr create --draft {title} && gh pr create --title real",
+                    f"gh pr create --body '--draft {title}'",
+                    f"gh pr ready 5 --draft {title}",
+                    f"gh pr edit 5 --draft {title}"):
+            self.assertEqual(bash(self.root, cmd)["permissionDecision"], "deny", cmd)
+        self.assertIsNone(bash(self.root, 'gh pr create --draft --title "[INCOMPLETE] x" --body y'))
+
+    def test_gh_api_pulls_and_send_pack_are_gated(self):
+        self.assertEqual(bash(self.root, "gh api repos/o/r/pulls -f title=x")["permissionDecision"], "deny")
+        self.assertEqual(bash(self.root, "git send-pack origin main")["permissionDecision"], "deny")
+
+    def test_less_and_output_flags_are_not_read_only(self):
+        root = make_repo([{"name": "unit", "command": PASS}])
+        self.assertEqual(bash(root, "git diff --output=.koliz/checks.json")["permissionDecision"], "deny")
+        self.assertEqual(bash(root, "less .koliz/checks.json")["permissionDecision"], "deny")
+
+
+class BaselineFromRemote(unittest.TestCase):
+    def test_committing_a_weaker_config_does_not_help(self):
+        root = make_repo([{"name": "unit", "command": FAIL}])
+        git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+        weaker = json.dumps({"checks": [{"name": "unit", "command": PASS}]})
+        with open(os.path.join(root, ".koliz", "checks.json"), "w", encoding="utf-8") as handle:
+            handle.write(weaker)
+        git(root, "commit", "-qam", "weaken")
+        out = bash(root, "gh pr create --title x")
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("differs from the committed version", out["permissionDecisionReason"])
+
+
 class ConfigProtection(unittest.TestCase):
     def test_edit_tools_cannot_touch_the_config(self):
         root = make_repo([{"name": "unit", "command": PASS}])

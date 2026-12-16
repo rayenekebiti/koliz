@@ -80,9 +80,9 @@ List the checks in `.koliz/checks.json` and commit it:
 {"timeout_seconds": 300, "checks": [{"name": "lint", "command": "ruff check ."}, {"name": "unit", "command": "python3 -m unittest"}]}
 ```
 
-- **The hook reads the file from `HEAD`.** A repository with no committed `checks.json` is not gated. If the working copy differs from `HEAD`, or the file is malformed or lists no checks, the gate denies.
+- **The trusted copy is the file on the remote default branch** (`origin/HEAD`, `origin/main` or `origin/master`), else `HEAD`, so committing a weaker file does not help. A repository with no such file is not gated. If the working copy differs from the trusted copy, or the file is malformed or lists no checks, the gate denies.
 - **Agents cannot edit the file.** The hook denies Edit, Write and MultiEdit on it, and Bash commands that mention it unless they only read it.
-- **Exemptions for unfinished work:** `git push` from a branch named `wip/*` or `incomplete/*`, and `gh pr create --draft` with a title that starts with `[INCOMPLETE]`.
+- **Exemptions for unfinished work** apply only to one plain command (no `;`, `&&`, `|`, redirects or substitutions): `git push [-u] [remote [ref]]` whose destination is a `wip/*` or `incomplete/*` branch (`--all`, `--mirror`, `-C` and other options are not exempt), and `gh pr create --draft` with a `--title` that starts with `[INCOMPLETE]`. `gh pr edit` and `gh pr ready` are never exempt.
 - **The commands run in your shell with your permissions** (they are shell command lines, such as `ruff check . && mypy .`), so commit only commands you would run yourself. A checks file in a repository you don't trust runs its commands at the first `git push`.
 - **Limits:** the hook matches the command text. A push made through a script or another tool is not seen, and it does not replace branch protection or CI.
 
