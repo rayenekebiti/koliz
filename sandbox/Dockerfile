@@ -28,4 +28,4 @@ ENV HOME=/home/node \
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
 WORKDIR /work
 ENTRYPOINT ["/usr/local/bin/koliz-entrypoint"]
-CMD ["--agent", "team-lead"]
+CMD []

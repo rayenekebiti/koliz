@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse(Bash) hook for read-only agents: security-reviewer, code-reviewer, codebase-scout.
+"""PreToolUse(Bash) hook for read-only agents: security-reviewer, codebase-scout.
 
 Denies shell commands that change files, git state or installed packages. Best-effort: it stops
 accidental writes, not a determined bypass. Running tests, linters and builds stays allowed.
