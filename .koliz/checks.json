@@ -1,0 +1,7 @@
+{
+  "timeout_seconds": 300,
+  "checks": [
+    {"name": "repo lint", "command": "python3 -m unittest tests.test_lint_repo"},
+    {"name": "checks gate unit tests", "command": "python3 -m unittest tests.test_checks_gate"}
+  ]
+}
