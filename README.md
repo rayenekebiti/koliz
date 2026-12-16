@@ -1,10 +1,11 @@
 # koliz
 
-Lightweight multi-agent workflow for Claude Code: 4 optional specialist agents, and a Docker/Squid egress-isolated sandbox.
+Lightweight multi-agent workflow for Claude Code: a `koliz` main agent, 4 optional specialist agents, and a Docker/Squid egress-isolated sandbox.
 
 ## Contents
 
-- `agents/` — 4 optional specialist agent definitions. Claude Code uses them when it chooses to, or when you ask; nothing forces them:
+- `agents/` — the `koliz` main agent plus 4 optional specialist agent definitions. The sandbox launches Claude Code with `--agent koliz`; locally, pass the same flag to use it. Claude Code uses the specialists when it chooses to, or when you ask; nothing forces them:
+  - `koliz` — main-session agent: does the work and delegates to the specialists below.
   - `codebase-scout` — read-only code search returning exact `file:line` locations.
   - `boilerplate-renamer` — mechanical renames, moves, and scaffolds.
   - `test-writer` — edge cases, error paths, permissions, regression, and E2E tests.
@@ -69,11 +70,11 @@ Optional per-repo policy, `.koliz/test-integrity.json` (committed; agents cannot
 {"default": "block", "rules": {"snapshot_update": "warn", "test_env_branch": "off"}, "ignore_paths": ["legacy/*"]}
 ```
 
-Then just run `claude` as usual. The agents are available to it as subagents; it decides when to delegate.
+Then run `claude --agent koliz`. The specialist agents are available to it as subagents; it decides when to delegate. Plain `claude` also works, without the `koliz` main agent.
 
 ### Sandboxed execution
 
-Run Claude Code inside a read-only container on a fresh clone behind the Squid egress allowlist:
+Run Claude Code (launched with `--agent koliz`) inside a read-only container on a fresh clone behind the Squid egress allowlist:
 
 ```bash
 ./sandbox/run.sh --project /path/to/your/repo

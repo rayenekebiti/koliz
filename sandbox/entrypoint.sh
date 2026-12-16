@@ -9,6 +9,6 @@ cp /opt/koliz/agents/*.md "$CLAUDE_DIR/agents/"
 # Keep running after Ctrl-C/TERM reach Claude, so uncommitted work is still saved as a branch.
 trap : INT TERM
 status=0
-claude --settings /etc/koliz/settings.json "$@" || status=$?
+claude --agent koliz --settings /etc/koliz/settings.json "$@" || status=$?
 /usr/local/bin/koliz-snapshot /work || echo "Could not save uncommitted work." >&2
 exit "$status"
