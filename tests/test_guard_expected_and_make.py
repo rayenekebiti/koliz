@@ -78,6 +78,16 @@ class MakeRecipeRule(unittest.TestCase):
         root = self._root("test: prep\n\ttrue\n\ntest:\n\trm -rf ../x\n")
         self.assertIsNotNone(check_command_intent("make test", root=root))
 
+    def test_assignments_inline_recipes_and_recursive_make_fail_closed(self):
+        for body in ("SHELL = /bin/evil\ntest:\n\ttrue\n", ".DEFAULT_GOAL := clean\ntest:\n\ttrue\n",
+                     "test: ; $(RM) ../x\n", "test:\n\t$(MAKE) -f evil.mk\n", "$(T):\n\ttrue\ntest:\n\ttrue\n",
+                     "test: $(DEPS)\n\ttrue\n"):
+            self.assertIsNotNone(check_command_intent("make test", root=self._root(body)), body)
+
+    def test_quoted_make_is_still_inspected(self):
+        root = self._root("clean:\n\trm -rf ../x\n")
+        self.assertIsNotNone(check_command_intent("'make' clean", root=root))
+
     def test_missing_target_fails_closed(self):
         self.assertIsNotNone(check_command_intent("make nothing", root=self._root("test:\n\ttrue\n")))
 

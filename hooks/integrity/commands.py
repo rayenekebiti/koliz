@@ -1232,15 +1232,16 @@ def _make_recipe_reason(command: str, root: str | None) -> str | None:
     if re.search(r"^\s*-?s?include\b", text, re.M) or _MAKE_UNMODELED_RE.search(text):
         return "make: Makefile uses include/$(shell)/pattern rules/::/!= (cannot inspect; fail-closed)"
 
+    for raw in text.splitlines():
+        if not raw.startswith(("\t", "#", " ")) and re.match(r"^\s*(?:export\b|unexport\b|override\b|define\b|[A-Za-z_.][\w.]*\s*(?:[:?+!]?=|::=))", raw):
+            return "make: Makefile assigns variables/exports (cannot inspect; fail-closed)"
+
     graph: dict[str, tuple[list[str], list[str]]] = {}
     first_target = None
     current: list[str] | None = None
     for line in text.splitlines():
         if line.startswith("\t") and current is not None:
-            rl = line.strip()
-            if re.search(r"[$][({]", rl.replace("$(MAKE)", "")):
-                return "make: recipe uses variable expansion (cannot inspect; fail-closed)"
-            current.append(rl)
+            current.append(line.strip())
         elif ":" in line and not line.startswith(("#", " ")) and "=" not in line.split(":", 1)[0]:
             head, _, tail = line.partition(":")
             prereqs = tail.split(";", 1)[0].split()
@@ -1251,6 +1252,8 @@ def _make_recipe_reason(command: str, root: str | None) -> str | None:
             bucket = graph.setdefault(names[0], ([], []))[1]
             if ";" in tail:
                 bucket.append(tail.split(";", 1)[1].strip())
+            if "$" in head or "$" in tail.split(";", 1)[0]:
+                return "make: variable in rule head/prerequisites (cannot inspect; fail-closed)"
             current = bucket
             for name in names:
                 pre = graph.setdefault(name, ([], bucket))[0]
@@ -1263,7 +1266,18 @@ def _make_recipe_reason(command: str, root: str | None) -> str | None:
         else:
             current = None
 
-    for match in _MAKE_CMD_RE.finditer(command):
+    for _pre, _rec in graph.values():
+        if any(re.search(r"[$][({]", rl) for rl in _rec):
+            return "make: recipe uses variable expansion (cannot inspect; fail-closed)"
+
+    own = list(_MAKE_CMD_RE.finditer(command))
+    # A dequoted variant may reveal a make call hidden by quoting; a variant that only repeats `make`
+    # with fewer arguments is ignored so `make test` is not mistaken for a bare (default-goal) `make`.
+    extra = [m for v in variants if v != command for m in _MAKE_CMD_RE.finditer(v) if m.group(1).strip()]
+    matches = own + extra if own else extra or own
+    if not matches:
+        return "make: invocation could not be parsed (fail-closed)"
+    for match in matches:
         args = match.group(1).split()
         reason = _make_args_reason(args)
         if reason:
@@ -1280,7 +1294,7 @@ def _make_recipe_reason(command: str, root: str | None) -> str | None:
                 continue
             seen.add(target)
             if target not in graph:
-                if target in targets:
+                if target in targets or not os.path.exists(os.path.join(root, target)):
                     return f"make: target {target!r} not found in Makefile (fail-closed)"
                 continue
             prereqs, recipe = graph[target]
