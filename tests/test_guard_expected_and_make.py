@@ -65,6 +65,22 @@ class MakeRecipeRule(unittest.TestCase):
         root2 = self._root("include other.mk\ntest:\n\ttrue\n")
         self.assertIsNotNone(check_command_intent("make test", root=root2))
 
+    def test_env_long_options_and_unmodeled_syntax_fail_closed(self):
+        root = self._root("test:\n\ttrue\n")
+        for cmd in ("MAKEFILES=evil.mk make test", "env MAKEFLAGS=-feval.mk make test", "make --eva='x' test",
+                    "make --dir=sub test", "make -E x test", "cd sub && make test", "make test CC=evil"):
+            self.assertIsNotNone(check_command_intent(cmd, root=root), cmd)
+        for body in ("X := $(shell rm -rf ../x)\ntest:\n\ttrue\n", "test:\n\t$(RM) ../x\n",
+                     "%.o: %.c\n\ttrue\ntest:\n\ttrue\n", "test:\n\ttrue\ntest::\n\ttrue\n"):
+            self.assertIsNotNone(check_command_intent("make test", root=self._root(body)), body)
+
+    def test_split_rule_definitions_are_merged(self):
+        root = self._root("test: prep\n\ttrue\n\ntest:\n\trm -rf ../x\n")
+        self.assertIsNotNone(check_command_intent("make test", root=root))
+
+    def test_missing_target_fails_closed(self):
+        self.assertIsNotNone(check_command_intent("make nothing", root=self._root("test:\n\ttrue\n")))
+
     def test_oversized_makefile_fails_closed(self):
         root = self._root("test:\n\ttrue\n" + "# pad\n" * 300000)
         self.assertIsNotNone(check_command_intent("make test", root=root))

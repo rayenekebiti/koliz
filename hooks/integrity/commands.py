@@ -1183,13 +1183,32 @@ _DESTRUCTIVE_RECIPE_RE = re.compile(
 
 
 _MAKE_MAX_BYTES = 1_000_000
-_MAKE_UNSAFE_FLAG_RE = re.compile(r"^(?:-[a-zA-Z]*[fCI]\S*|--(?:file|makefile|directory|include-dir)\b.*)$")
+_MAKE_ENV_RE = re.compile(r"\b(?:GNU)?MAKEFILES\b|\bMAKEFLAGS\b|\bMFLAGS\b|\bGNUMAKEFLAGS\b|\bMAKEOVERRIDES\b")
+_MAKE_CD_RE = re.compile(r"\b(?:cd|pushd|chdir)\b")
+_MAKE_SAFE_SHORT = frozenset("kniqsSrRBew0123456789j")
+_MAKE_UNMODELED_RE = re.compile(r"\$[({]\s*(?:shell|eval|call|foreach|file|value|origin)\b|!=|^\s*\.DEFAULT\b|::|%", re.M)
+
+
+def _make_args_reason(args: list[str]) -> str | None:
+    for a in args:
+        if a.startswith("--"):
+            return f"make option {a!r} cannot be inspected (fail-closed)"
+        if a.startswith("-") and len(a) > 1 and not set(a[1:]) <= _MAKE_SAFE_SHORT:
+            return f"make option {a!r} cannot be inspected (fail-closed)"
+    return None
 
 
 def _make_recipe_reason(command: str, root: str | None) -> str | None:
-    """Deny `make` when a reachable recipe is destructive, or when the makefile cannot be resolved (fail closed)."""
-    if not root or not re.search(r"\bmake\b", command):
+    """Deny `make` when a reachable recipe is destructive, or when anything cannot be modelled (fail closed)."""
+    if not root:
         return None
+    variants = list(_dequoted_variants(command)) + [command]
+    if not any(re.search(r"\bmake\b", v) for v in variants):
+        return None
+    if any(_MAKE_ENV_RE.search(v) for v in variants):
+        return "make: MAKEFILES/MAKEFLAGS-style environment cannot be inspected (fail-closed)"
+    if any(_MAKE_CD_RE.search(v) for v in variants):
+        return "make: working directory changes before make cannot be inspected (fail-closed)"
     mk = None
     for name in ("GNUmakefile", "makefile", "Makefile"):
         cand = os.path.join(root, name)
@@ -1197,7 +1216,7 @@ def _make_recipe_reason(command: str, root: str | None) -> str | None:
             mk = cand
             break
     if mk is None:
-        return None
+        return "make: no Makefile found in the repo root to inspect (fail-closed)"
     real_root = os.path.realpath(root)
     real_mk = os.path.realpath(mk)
     if not real_mk.startswith(real_root + os.sep) or not os.path.isfile(real_mk):
@@ -1209,23 +1228,36 @@ def _make_recipe_reason(command: str, root: str | None) -> str | None:
         return f"make: cannot read Makefile (fail-closed): {exc}"
     if len(text) > _MAKE_MAX_BYTES:
         return "make: Makefile too large to inspect (fail-closed)"
+    text = text.replace("\\\n", " ")
+    if re.search(r"^\s*-?s?include\b", text, re.M) or _MAKE_UNMODELED_RE.search(text):
+        return "make: Makefile uses include/$(shell)/pattern rules/::/!= (cannot inspect; fail-closed)"
 
-    graph: dict[str, tuple[list[str], list[str]]] = {}  # target -> (prereqs, recipe lines)
+    graph: dict[str, tuple[list[str], list[str]]] = {}
     first_target = None
     current: list[str] | None = None
-    for line in text.replace("\\\n", " ").splitlines():
-        if re.match(r"\s*-?s?include\b", line):
-            return "make: Makefile uses include (cannot inspect fully; fail-closed)"
+    for line in text.splitlines():
         if line.startswith("\t") and current is not None:
-            current.append(line.strip())
+            rl = line.strip()
+            if re.search(r"[$][({]", rl.replace("$(MAKE)", "")):
+                return "make: recipe uses variable expansion (cannot inspect; fail-closed)"
+            current.append(rl)
         elif ":" in line and not line.startswith(("#", " ")) and "=" not in line.split(":", 1)[0]:
             head, _, tail = line.partition(":")
-            prereqs = tail.split(";", 1)[0].replace(":", " ").split()
-            inline = [tail.split(";", 1)[1].strip()] if ";" in tail else []
-            recipe: list[str] = list(inline)
-            current = recipe
-            for name in head.split():
-                graph[name] = (prereqs, recipe)
+            prereqs = tail.split(";", 1)[0].split()
+            names = head.split()
+            if not names:
+                current = None
+                continue
+            bucket = graph.setdefault(names[0], ([], []))[1]
+            if ";" in tail:
+                bucket.append(tail.split(";", 1)[1].strip())
+            current = bucket
+            for name in names:
+                pre = graph.setdefault(name, ([], bucket))[0]
+                pre.extend(prereqs)
+                graph[name] = (pre, bucket)
+                if name == ".DEFAULT_GOAL":
+                    return "make: .DEFAULT_GOAL cannot be inspected (fail-closed)"
                 if first_target is None and not name.startswith("."):
                     first_target = name
         else:
@@ -1233,16 +1265,24 @@ def _make_recipe_reason(command: str, root: str | None) -> str | None:
 
     for match in _MAKE_CMD_RE.finditer(command):
         args = match.group(1).split()
-        if any(_MAKE_UNSAFE_FLAG_RE.match(a) for a in args):
-            return "make: -f/-C/-I/--file/--directory cannot be inspected (fail-closed)"
-        targets = [t for t in args if not t.startswith("-") and "=" not in t] or ([first_target] if first_target else [])
+        reason = _make_args_reason(args)
+        if reason:
+            return reason
+        targets = [t for t in args if not t.startswith("-") and "=" not in t]
+        if any("=" in t for t in args):
+            return "make: VAR=value overrides cannot be inspected (fail-closed)"
+        targets = targets or ([first_target] if first_target else [])
         seen: set[str] = set()
         stack = list(targets)
         while stack:
             target = stack.pop()
-            if target in seen or target not in graph:
+            if target in seen:
                 continue
             seen.add(target)
+            if target not in graph:
+                if target in targets:
+                    return f"make: target {target!r} not found in Makefile (fail-closed)"
+                continue
             prereqs, recipe = graph[target]
             stack.extend(prereqs)
             for recipe_line in recipe:
