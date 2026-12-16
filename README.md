@@ -1,85 +1,75 @@
 # koliz
 
-Lightweight multi-agent workflow for Claude Code: a `team-lead` coordinator, 8 specialist agents, a bounded auto-continue hook, an event-sourced task tracker, and a Docker/Squid egress-isolated sandbox.
+Lightweight multi-agent workflow for Claude Code: 4 optional specialist agents, and a Docker/Squid egress-isolated sandbox.
 
 ## Contents
 
-- `agents/` — `team-lead.md` plus 8 specialist agent definitions:
-  - `feature-planner` — turns a request into acceptance criteria and ordered one-commit steps.
+- `agents/` — 4 optional specialist agent definitions. Claude Code uses them when it chooses to, or when you ask; nothing forces them:
   - `codebase-scout` — read-only code search returning exact `file:line` locations.
-  - `feature-builder` — implements one plan step of application logic (including auth/access logic paired with `security-reviewer`) using TDD.
-  - `frontend-ux` — presentation layer, responsiveness, and WCAG 2.2 AA accessibility.
   - `boilerplate-renamer` — mechanical renames, moves, and scaffolds.
   - `test-writer` — edge cases, error paths, permissions, regression, and E2E tests.
-  - `code-reviewer` — read-only correctness, plan compliance, and test-quality review of the integrated diff.
   - `security-reviewer` — read-only security audit of diffs and auth/access flows.
-- `hooks/team_loop.py` — stdlib-only `Stop` and `UserPromptSubmit` hook enforcing a bounded `STATUS` loop (`IN PROGRESS`, `NEEDS YOU`, `BLOCKED`, `VERIFIED`) with turn limits (`TEAM_LOOP_MAX`, default `12`), wall-clock limits (`TEAM_LOOP_MAX_MINUTES`, default `60`), and repeat-step detection.
-- `tools/task_state.py` — stdlib-only event-sourced task tracker and crash-resilient checkpoint tool storing JSON events outside the git worktree (`KOLIZ_TASK_STATE_DIR`, default `~/.local/state/koliz/projects`).
+- `hooks/` — small, stdlib-only, opt-in Claude Code hooks (register them in `~/.claude/settings.json`, see below):
+  - `test_integrity_guard.py` + `integrity/` — **test anti-cheat.** Blocks edits that skip, delete, empty or weaken tests or test config, shell commands that filter or mask test runs, and (at the end of the session) any such change across the whole session's diff. It also catches production code that branches on "am I under test", lowered coverage thresholds, CI test steps allowed to fail, and rewritten snapshots, and it warns when code changed after the last passing test run. Rules are `block` or `warn` per repo in `.koliz/test-integrity.json`; only a human can change that file or grant an override (`tools/test_integrity.py grant-override`, which needs a real terminal).
+  - `readonly_guard.py` — keeps the read-only agents (`security-reviewer`, `codebase-scout`) from changing files.
+  - `secret_guard.py` — blocks tool calls that carry live API keys, tokens or private keys.
+  - `format_on_edit.py` — runs the formatter a project already uses after edits.
+- `tools/lint_repo.py` — repository linter.
+- `tools/test_integrity.py` — CLI for the anti-cheat: `check`, `status`, `grant-override`, `revoke-override`, `inspect-command`.
+- `tests/` — run `python3 -m unittest tests.test_lint_repo`; the other test files were written for a larger project and are being triaged.
 - `sandbox/` — Docker Compose + Squid egress-allowlisted container runner (`run.sh`, `Dockerfile`, `docker-compose.yml`, `entrypoint.sh`, `snapshot.sh`, `squid.conf`, `allowed-domains.txt`, `container-settings.json`) that clones the repo into an isolated workspace and fetches branches (including `session-uncommitted`) back for review.
 
 ## Quick start
 
 ### Local setup
 
-Copy the agents, hook, and task-state tool into `~/.claude/`:
+Copy the agents and hooks into `~/.claude/`:
 
 ```bash
-mkdir -p ~/.claude/agents ~/.claude/hooks/team ~/.claude/tools/koliz
+mkdir -p ~/.claude/agents ~/.claude/hooks/team
 cp agents/*.md ~/.claude/agents/
-cp hooks/team_loop.py ~/.claude/hooks/team/
-cp tools/task_state.py ~/.claude/tools/koliz/
-chmod +x ~/.claude/hooks/team/team_loop.py ~/.claude/tools/koliz/task_state.py
+cp -r hooks/. ~/.claude/hooks/team/
+chmod +x ~/.claude/hooks/team/*.py
 ```
 
-Configure `~/.claude/settings.json` with `worktree.baseRef = "head"` and the `team_loop.py` hooks:
+Configure `~/.claude/settings.json` with `worktree.baseRef = "head"`:
 
 ```json
 {
   "worktree": {
     "baseRef": "head"
-  },
-  "hooks": {
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$HOME\"/.claude/hooks/team/team_loop.py stop",
-            "timeout": 60
-          }
-        ]
-      }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$HOME\"/.claude/hooks/team/team_loop.py reset",
-            "timeout": 10
-          }
-        ]
-      }
-    ]
   }
 }
 ```
 
-Then start the coordinator:
+### Hooks (opt in)
 
-```bash
-claude --agent team-lead
+Nothing is forced. Add only the hooks you want to `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{"hooks": [{"type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/test_integrity_guard.py session-start", "timeout": 10}]}],
+    "PreToolUse": [
+      {"matcher": "Bash|Edit|MultiEdit|Write|NotebookEdit", "hooks": [{"type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/test_integrity_guard.py pretool", "timeout": 10}]},
+      {"matcher": "Bash|Edit|MultiEdit|Write|NotebookEdit|mcp__.*", "hooks": [{"type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/secret_guard.py", "timeout": 10}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/test_integrity_guard.py posttool", "timeout": 20}]},
+      {"matcher": "Edit|MultiEdit|Write", "hooks": [{"type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/format_on_edit.py", "timeout": 40}]}
+    ],
+    "Stop": [{"hooks": [{"type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/test_integrity_guard.py stop", "timeout": 60}]}]
+  }
+}
 ```
 
-### Task state CLI
+Optional per-repo policy, `.koliz/test-integrity.json` (committed; agents cannot edit it):
 
-```bash
-python3 -I tools/task_state.py init --project . --goal "Implement feature X" --plan docs/plans/plan.md
-python3 -I tools/task_state.py task create --project . --id step-1 --title "Add endpoint" --owner feature-builder
-python3 -I tools/task_state.py task update --project . --id step-1 --status done --commit <sha>
-python3 -I tools/task_state.py checkpoint --project . --summary "Step 1 integrated" --next "Run test-writer"
-python3 -I tools/task_state.py resume --project .
+```json
+{"default": "block", "rules": {"snapshot_update": "warn", "test_env_branch": "off"}, "ignore_paths": ["legacy/*"]}
 ```
+
+Then just run `claude` as usual. The agents are available to it as subagents; it decides when to delegate.
 
 ### Sandboxed execution
 

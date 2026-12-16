@@ -9,6 +9,7 @@ starting HEAD SHA on SubagentStart.
 from __future__ import annotations
 
 import json
+import re
 import os
 import sys
 
@@ -125,6 +126,8 @@ def evaluate_pretool(event: dict) -> str | None:
         command = tool_input.get("command")
         if not isinstance(command, str) or not command.strip():
             return None
+        if _POLICY_NAME in command.casefold() and not _READ_ONLY_RE.match(command):
+            return _POLICY_MSG
         ti = _load_test_integrity()
         return ti.check_command_intent(command, root=cwd)
 
@@ -134,6 +137,8 @@ def evaluate_pretool(event: dict) -> str | None:
             return None
 
         ti = _load_test_integrity()
+        if _is_policy_path(file_path, cwd):
+            return _POLICY_MSG
         prot = ti.protected_path_reason(file_path, allow_repo_source=True)
         if prot:
             return f"Blocked: {prot}"
@@ -207,11 +212,100 @@ def handle_subagent_start(event: dict) -> None:
     ti.record_subagent_base(agent_id, cwd)
 
 
+def _event_cwd(event: dict) -> str | None:
+    cwd = event.get("cwd") or os.getcwd()
+    if not isinstance(cwd, str) or not cwd or "\x00" in cwd or not os.path.isdir(cwd):
+        return None
+    return cwd
+
+
+_POLICY_NAME = ".koliz/test-integrity.json"
+_POLICY_MSG = "Blocked: the test-integrity policy can only be changed by a human, not by an agent"
+_READ_ONLY_RE = re.compile(r"^\s*(cat|less|head|tail|grep|rg|ls|stat|wc|git\s+(diff|show|log|status))\s[^;&|<>`$()]*$")
+
+
+def _is_policy_path(file_path: str, cwd: str) -> bool:
+    expanded = os.path.expanduser(file_path)
+    absolute = expanded if os.path.isabs(expanded) else os.path.join(cwd, expanded)
+    for cand in (file_path, absolute, os.path.realpath(absolute)):
+        if os.path.normpath(cand).replace(os.sep, "/").casefold().endswith(_POLICY_NAME):
+            return True
+    return False
+
+
+def handle_session_start(event: dict) -> None:
+    """Record the commit the session started from; ``Stop`` diffs the whole session against it."""
+    session_id, cwd = event.get("session_id"), _event_cwd(event)
+    if isinstance(session_id, str) and session_id and cwd:
+        ti = _load_test_integrity()
+        # Never move an existing base forward: resume/clear/compact re-fire SessionStart and would hide earlier edits.
+        if not ti.resolve_subagent_base("session:" + session_id, cwd):
+            ti.record_subagent_base("session:" + session_id, cwd)
+
+
+def handle_posttool(event: dict) -> None:
+    """Remember genuine test runs so ``Stop`` can tell whether the code was tested after its last change."""
+    if event.get("tool_name") != "Bash":
+        return
+    session_id, cwd = event.get("session_id"), _event_cwd(event)
+    command = (event.get("tool_input") or {}).get("command")
+    response = event.get("tool_response")
+    if not (isinstance(session_id, str) and session_id and cwd and isinstance(command, str)):
+        return
+    if isinstance(response, dict):
+        output = "\n".join(str(response.get(k) or "") for k in ("stdout", "stderr", "output"))
+    else:
+        output = str(response or "")
+    ti = _load_test_integrity()
+    try:
+        ti.record_test_run(session_id, cwd, command, output)
+    except (ti.TestIntegrityError, OSError):
+        return
+
+
+def evaluate_stop(event: dict) -> dict | None:
+    """Check the session's whole diff. Returns the hook output to print, or ``None`` for silence."""
+    session_id, cwd = event.get("session_id"), _event_cwd(event)
+    if not (isinstance(session_id, str) and session_id and cwd):
+        return None
+    ti = _load_test_integrity()
+    base = ti.resolve_subagent_base("session:" + session_id, cwd)
+    try:
+        report = ti.check_diff(cwd, base_sha=base)
+    except ti.TestIntegrityError:
+        return None
+    notes: list[str] = []
+    for item in report.get("warnings", []):
+        where = f"{item['file']}:{item['line']}: " if item.get("file") else ""
+        notes.append(f"{where}[{item.get('rule')}] {item.get('message')}")
+    try:
+        stale = ti.stale_reason(session_id, cwd, base)
+    except ti.TestIntegrityError:
+        stale = None
+    if stale:
+        notes.append(f"[tests_not_rerun] {stale}")
+
+    blocking = report.get("blocking_findings", [])
+    tamper = [f for f in blocking if f.get("rule") == "policy_tampering"]
+    if blocking and (tamper or not event.get("stop_hook_active")):
+        reason = _format_findings(blocking)
+        reason += (
+            ". Fix the code instead of weakening the tests. If the change is intentional, stop and ask "
+            "the user to approve it with `python3 tools/test_integrity.py grant-override`."
+        )
+        return {"decision": "block", "reason": reason}
+    if blocking:  # already asked once this turn; do not loop, just keep the user informed
+        notes.insert(0, _format_findings(blocking))
+    if notes:
+        return {"systemMessage": "Test integrity: " + "; ".join(notes)}
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Hook entry point supporting PreToolUse (default) and subagent-start modes."""
+    """Hook entry point. Modes: pretool (default), session-start, posttool, stop, subagent-start."""
     args = sys.argv[1:] if argv is None else list(argv)
     mode = args[0] if args else "pretool"
-    if mode not in {"pretool", "pre-tool-use", "subagent-start"}:
+    if mode not in {"pretool", "pre-tool-use", "session-start", "posttool", "stop", "subagent-start"}:
         sys.stderr.write(f"Unknown test_integrity_guard mode: {mode}\n")
         return 2
 
@@ -224,6 +318,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if mode == "subagent-start" or (not args and event.get("hook_event_name") == "SubagentStart"):
         handle_subagent_start(event)
+        return 0
+    if mode == "session-start":
+        handle_session_start(event)
+        return 0
+    if mode == "posttool":
+        handle_posttool(event)
+        return 0
+    if mode == "stop":
+        out = evaluate_stop(event)
+        if out:
+            print(json.dumps(out))
         return 0
 
     reason = evaluate_pretool(event)

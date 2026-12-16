@@ -214,7 +214,4 @@ fi
 if [ "$BUILD" = 1 ]; then
   "${COMPOSE[@]}" build agent
 fi
-if [ "$#" = 0 ]; then
-  set -- --agent team-lead
-fi
 "${COMPOSE[@]}" run --rm agent "$@"

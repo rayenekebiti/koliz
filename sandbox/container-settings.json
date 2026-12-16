@@ -2,30 +2,6 @@
   "worktree": {
     "baseRef": "head"
   },
-  "hooks": {
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$HOME\"/.claude/hooks/team/team_loop.py stop",
-            "timeout": 60
-          }
-        ]
-      }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$HOME\"/.claude/hooks/team/team_loop.py reset",
-            "timeout": 10
-          }
-        ]
-      }
-    ]
-  },
   "permissions": {
     "defaultMode": "default",
     "disableBypassPermissionsMode": true,
