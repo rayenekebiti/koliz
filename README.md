@@ -83,7 +83,7 @@ The agents (`agents/*.md`) are plain Markdown and work as they are. The hooks us
   ```
 
   Replace `python3` with `python` in every command above, including the `grant-override` command in hook messages.
-- **Formatter:** `format_on_edit.py` finds `prettier.cmd` and `.venv\Scripts\ruff.exe`. On Windows it cannot check file owner or permission bits, so it only requires that the tool is inside the project and not tracked by git.
+- **Formatter:** the standard library cannot read file owners or ACLs on Windows, so `format_on_edit.py` trusts no project-local tool there. It will not run `node_modules\.bin\prettier` or `.venv\Scripts\ruff.exe`. It uses `ruff`, `gofmt` and `rustfmt` from `PATH` only, and Prettier is not run on Windows. A `.cmd` or `.bat` launcher is also skipped for file names that contain `& | < > ^ % ! " ( )`.
 - **Protected state directory:** the integrity state directory is created with mode `0700`, which Windows ignores. Keep it under your own user profile.
 - **Sandbox runner:** `sandbox/run.sh` needs Bash and Docker. Run it inside WSL2 (Docker Desktop with the WSL2 backend). `.gitattributes` keeps `*.sh`, the `Dockerfile` and `*.py` as LF so a Windows checkout still builds the Linux image. There is no PowerShell port of `run.sh`.
 

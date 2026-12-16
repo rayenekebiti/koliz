@@ -21,7 +21,8 @@ class FormatOnEditWindows(unittest.TestCase):
         st = types.SimpleNamespace(st_mode=0o100666)
         with mock.patch.object(format_on_edit, "IS_WINDOWS", True), \
                 mock.patch.object(format_on_edit.os, "getuid", side_effect=AttributeError, create=True):
-            self.assertTrue(format_on_edit.owned_and_private(st))
+            # No getuid() call, and no project-local binary is trusted (the owner cannot be checked).
+            self.assertFalse(format_on_edit.owned_and_private(st))
 
     def test_ownership_check_still_rejects_group_writable_on_posix(self):
         st = types.SimpleNamespace(st_uid=os.getuid() if hasattr(os, "getuid") else 0, st_mode=0o100775)

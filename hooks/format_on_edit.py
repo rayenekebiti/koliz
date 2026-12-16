@@ -67,10 +67,11 @@ def local_binary(directory, *parts):
 
 
 def owned_and_private(st):
-    """POSIX: owned by you and not group- or world-writable. Windows has no such mode bits, so only the
-    in-project and untracked checks apply there."""
+    """POSIX: owned by you and not group- or world-writable. Windows has no such mode bits and the
+    standard library cannot read the owner or ACL, so no project-local binary is trusted there; the
+    formatter falls back to tools on PATH."""
     if IS_WINDOWS:
-        return True
+        return False
     return st.st_uid == os.getuid() and not st.st_mode & 0o022
 
 
