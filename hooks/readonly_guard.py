@@ -58,7 +58,7 @@ def reason_for(cmd):
 
 def main():
     try:
-        event = json.load(sys.stdin)
+        event = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
     except Exception:
         return 0
     cmd = (event.get("tool_input") or {}).get("command") or ""

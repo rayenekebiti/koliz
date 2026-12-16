@@ -310,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        event = json.load(sys.stdin)
+        event = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
     except Exception:
         return 0
     if not isinstance(event, dict):

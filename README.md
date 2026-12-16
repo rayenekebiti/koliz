@@ -64,6 +64,29 @@ Nothing is forced. Add only the hooks you want to `~/.claude/settings.json`:
 }
 ```
 
+### Windows
+
+The agents (`agents/*.md`) are plain Markdown and work as they are. The hooks use only the Python standard library and run on Windows with these differences. I have not run them on a Windows machine. `tests/test_windows_compat.py` simulates the Windows branches on any OS.
+
+- **Install** (PowerShell):
+
+  ```powershell
+  New-Item -ItemType Directory -Force "$HOME\.claude\agents", "$HOME\.claude\hooks\team" | Out-Null
+  Copy-Item agents\*.md "$HOME\.claude\agents\"
+  Copy-Item -Recurse -Force hooks\* "$HOME\.claude\hooks\team\"
+  ```
+
+- **Hook commands:** Windows usually has no `python3`. Use `python` (or `py -3`) in the `command` fields. Claude Code on Windows normally runs hook commands through Git Bash, so `"$HOME"` still works (check this on your setup):
+
+  ```json
+  {"type": "command", "command": "python -I \"$HOME\"/.claude/hooks/team/secret_guard.py", "timeout": 10}
+  ```
+
+  Replace `python3` with `python` in every command above, including the `grant-override` command in hook messages.
+- **Formatter:** `format_on_edit.py` finds `prettier.cmd` and `.venv\Scripts\ruff.exe`. On Windows it cannot check file owner or permission bits, so it only requires that the tool is inside the project and not tracked by git.
+- **Protected state directory:** the integrity state directory is created with mode `0700`, which Windows ignores. Keep it under your own user profile.
+- **Sandbox runner:** `sandbox/run.sh` needs Bash and Docker. Run it inside WSL2 (Docker Desktop with the WSL2 backend). `.gitattributes` keeps `*.sh`, the `Dockerfile` and `*.py` as LF so a Windows checkout still builds the Linux image. There is no PowerShell port of `run.sh`.
+
 Optional per-repo policy, `.koliz/test-integrity.json` (committed; agents cannot edit it):
 
 ```json

@@ -1,0 +1,6 @@
+# Keep shell scripts and Docker files LF so they run in Linux containers when checked out on Windows.
+*.sh text eol=lf
+sandbox/Dockerfile text eol=lf
+sandbox/*.conf text eol=lf
+sandbox/*.txt text eol=lf
+*.py text eol=lf

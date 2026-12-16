@@ -50,6 +50,30 @@ def find_up(start, names, root):
         d = os.path.dirname(d)
 
 
+IS_WINDOWS = os.name == "nt"
+
+
+def local_binary(directory, *parts):
+    """Path of a tool installed under ``directory``, or the plain path when it is not there.
+
+    On Windows the tool is ``name.cmd`` or ``name.exe`` and a virtualenv keeps it in ``Scripts``.
+    """
+    base = os.path.join(directory, *parts)
+    if IS_WINDOWS:
+        for ext in (".exe", ".cmd", ".bat"):
+            if os.path.exists(base + ext):
+                return base + ext
+    return base
+
+
+def owned_and_private(st):
+    """POSIX: owned by you and not group- or world-writable. Windows has no such mode bits, so only the
+    in-project and untracked checks apply there."""
+    if IS_WINDOWS:
+        return True
+    return st.st_uid == os.getuid() and not st.st_mode & 0o022
+
+
 def trusted(binary, root):
     """A project-local binary is run only if it stays in the project, is yours and is not shared-writable."""
     try:
@@ -57,7 +81,7 @@ def trusted(binary, root):
         st = os.stat(real)
     except OSError:
         return False
-    if not (inside(real, root) and st.st_uid == os.getuid() and not st.st_mode & 0o022 and os.access(real, os.X_OK)):
+    if not (inside(real, root) and owned_and_private(st) and os.access(real, os.X_OK)):
         return False
     # A binary committed to the repo is repo-controlled code, not an installed tool.
     tracked = subprocess.run(["git", "-C", root, "ls-files", "--error-unmatch", real],
@@ -85,13 +109,13 @@ def command_for(path, root):
     if ext in PRETTIER_EXTS:
         base = find_up(here, ["node_modules"], root)
         if base:
-            bin_ = os.path.join(base, "node_modules", ".bin", "prettier")
+            bin_ = local_binary(base, "node_modules", ".bin", "prettier")
             if trusted(bin_, root) and not any(os.path.exists(os.path.join(base, c)) for c in _EXEC_PRETTIER_CONFIGS):
                 return [bin_, "--write", "--log-level", "warn", path], base
     if ext in (".py", ".pyi"):
         base = find_up(here, ["pyproject.toml", "ruff.toml", ".ruff.toml"], root)
         if base and ruff_configured(base):
-            venv_ruff = os.path.join(base, ".venv", "bin", "ruff")
+            venv_ruff = local_binary(base, ".venv", "Scripts" if IS_WINDOWS else "bin", "ruff")
             ruff = venv_ruff if trusted(venv_ruff, root) else shutil.which("ruff")
             if ruff:
                 return [ruff, "format", "--quiet", path], base
@@ -106,7 +130,7 @@ def command_for(path, root):
 
 def main():
     try:
-        event = json.load(sys.stdin)
+        event = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
     except Exception:
         return 0
     path = (event.get("tool_input") or {}).get("file_path")
