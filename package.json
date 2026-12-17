@@ -1,0 +1,13 @@
+{
+  "name": "koliz-js-tooling",
+  "private": true,
+  "description": "JS/TS lint tooling for koliz (vendored anti-slop Oxlint rules). Koliz itself is Python.",
+  "type": "module",
+  "scripts": {
+    "lint:js": "oxlint"
+  },
+  "devDependencies": {
+    "@oxlint/plugins": "1.98.0",
+    "oxlint": "1.98.0"
+  }
+}

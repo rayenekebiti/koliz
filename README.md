@@ -118,6 +118,13 @@ Optional per-repo policy, `.koliz/test-integrity.json` (committed; agents cannot
 
 Then run `claude --agent koliz`. The specialist agents are available to it as subagents; it decides when to delegate. Plain `claude` also works, without the `koliz` main agent.
 
+### JS/TS lint (anti-slop)
+
+Koliz is Python, but agents may write JS/TS in the projects they work on. `oxlint.config.ts` enables the vendored
+[dmmulroy/anti-slop](https://github.com/dmmulroy/anti-slop) Oxlint rules (`tools/oxlint/anti-slop/`, provenance in
+`UPSTREAM.md`). Run `npm ci && npm run lint:js`. The vendored copy is ours to edit. The opt-in Effect rules are copied but
+not enabled. It is not in `.koliz/checks.json`, which the gate hook protects from edits.
+
 ### Sandboxed execution
 
 Run Claude Code (launched with `--agent koliz`) inside a read-only container on a fresh clone behind the Squid egress allowlist:
