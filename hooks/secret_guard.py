@@ -30,7 +30,7 @@ def find_secret(tool_input):
 
 def main():
     try:
-        event = json.load(sys.stdin)
+        event = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
     except Exception:
         return 0
     label = find_secret(event.get("tool_input"))

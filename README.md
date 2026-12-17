@@ -64,6 +64,30 @@ Nothing is forced. Add only the hooks you want to `~/.claude/settings.json`:
 }
 ```
 
+### Windows
+
+The agents (`agents/*.md`) are plain Markdown and work as they are. The hooks use only the Python standard library and run on Windows with these differences. I have not run them on a Windows machine. `tests/test_windows_compat.py` simulates the Windows branches on any OS.
+
+- **Install** (PowerShell):
+
+  ```powershell
+  New-Item -ItemType Directory -Force "$HOME\.claude\agents", "$HOME\.claude\hooks\team" | Out-Null
+  Copy-Item agents\*.md "$HOME\.claude\agents\"
+  Copy-Item -Recurse -Force hooks\* "$HOME\.claude\hooks\team\"
+  ```
+
+- **Hook commands:** Windows usually has no `python3`. Use `python` (or `py -3`) in the `command` fields. Claude Code on Windows normally runs hook commands through Git Bash, so `"$HOME"` still works (check this on your setup):
+
+  ```json
+  {"type": "command", "command": "python -I \"$HOME\"/.claude/hooks/team/secret_guard.py", "timeout": 10}
+  ```
+
+  Replace `python3` with `python` in every command above, including the `grant-override` command in hook messages.
+- **Agent hooks:** `agents/codebase-scout.md` and `agents/security-reviewer.md` each declare a `readonly_guard.py` hook in their front matter with `python3 -I`. Edit the installed copies in `%USERPROFILE%\.claude\agents\` and change `python3` to `python` (or `py -3`). A hook command that fails to start does not block the tool call, so until you edit them the read-only guard does not run on those two agents.
+- **Formatter:** the standard library cannot read file owners or ACLs on Windows, so `format_on_edit.py` trusts no project-local tool there. It will not run `node_modules\.bin\prettier` or `.venv\Scripts\ruff.exe`. It uses `ruff`, `gofmt` and `rustfmt` from `PATH` only, and Prettier is not run on Windows. A `.cmd` or `.bat` launcher is also skipped for file names that contain `& | < > ^ % ! " ( )`.
+- **Protected state directory:** the integrity state directory is created with mode `0700`, which Windows ignores. Keep it under your own user profile.
+- **Sandbox runner:** `sandbox/run.sh` needs Bash and Docker. Run it inside WSL2 (Docker Desktop with the WSL2 backend). `.gitattributes` keeps `*.sh`, the `Dockerfile` and `*.py` as LF so a Windows checkout still builds the Linux image. There is no PowerShell port of `run.sh`.
+
 ### Required checks gate (opt in)
 
 A rule in `CLAUDE.md` is only a prompt. `hooks/checks_gate.py` enforces it: before `gh pr create`, `gh pr edit`, `gh pr ready` or `git push`, it runs the repository's required checks itself and denies the call if any fails or times out. It does not trust the agent's report.
