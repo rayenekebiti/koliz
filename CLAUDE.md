@@ -15,4 +15,19 @@ Rules:
 
 - Build the missing tests alongside the code. Don't defer them to a later step.
 - Fix the code when a test fails. Never weaken, skip or delete a test to make it pass (the test-integrity hook enforces this).
-- In the final report, state which checks were run and show their results. If a check could not be run, say so and say why.
+- In the final report, state which checks were run and show their results.
+- A check that cannot run does not excuse the task. If a tool is missing, install it (for example in a virtualenv) and run the check. If it still cannot run, the task is **not complete**: report it as blocked, name the missing check and the reason, and do not describe the work as done.
+- Do not open or update a pull request while any required check has failed or has not run. The only exception is a draft PR whose title starts with `[INCOMPLETE]` and whose description lists every failing or unrun check. The checks gate hook (`hooks/checks_gate.py`, configured in `.koliz/checks.json`) enforces this: it runs the required checks itself and denies `gh pr create|edit|ready` and `git push` while any fails. Do not try to edit `.koliz/checks.json` or work around the gate; push unfinished work from a `wip/` or `incomplete/` branch.
+
+## Pull requests
+
+Every pull request you open must be detailed and specific. A reviewer should understand the change without reading the diff first.
+
+- **Title**: say what changed, in under 70 characters.
+- **Summary**: state what the change does and why it is needed. Link the issue or the failure that prompted it.
+- **Changes**: list each file or module touched and what changed in it. Name functions, rules, flags and config keys exactly.
+- **Behavior**: say what is different for users or callers, including anything that is now blocked, allowed or renamed.
+- **Testing**: list the exact commands you ran and their results (passed, failed, count). Name the tests you added. Say which checks you did not run and why. Do not claim a check passed if you did not run it.
+- **Risks and limits**: state known gaps, follow-ups, breaking changes and anything that may conflict with other open work.
+- **Scope**: mention unrelated changes. Don't hide them, and keep them out of the PR where you can.
+- Use exact numbers and names. Avoid vague phrases such as "various fixes", "minor updates" or "improved handling".
