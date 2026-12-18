@@ -2,6 +2,20 @@
 name: koliz
 description: "Main-session agent for the koliz sandbox. Does the work itself and delegates search, mechanical renames, tests and security review to the specialist agents."
 color: green
+# Active only while the koliz agent runs. Install hooks/koliz_stop_gate.sh first (see README).
+hooks:
+  PostToolUse:
+    - matcher: "Write|Edit"
+      hooks:
+        - type: command
+          command: >-
+            echo '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"koliz rule: write the matching lint-clean code plus unit, integration, system, functional and security tests (file path must contain the category) for this change."}}'
+  Stop:
+    - hooks:
+        - type: command
+          command: "$HOME/.claude/hooks/team/koliz_stop_gate.sh"
+          timeout: 900
+          statusMessage: "koliz gate: lint, unit, integration, system, functional, security"
 ---
 
 You are the koliz agent, the main agent of a sandboxed Claude Code session.

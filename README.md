@@ -30,7 +30,7 @@ Copy the agents and hooks into `~/.claude/`:
 mkdir -p ~/.claude/agents ~/.claude/hooks/team
 cp agents/*.md ~/.claude/agents/
 cp -r hooks/. ~/.claude/hooks/team/
-chmod +x ~/.claude/hooks/team/*.py
+chmod +x ~/.claude/hooks/team/*.py ~/.claude/hooks/team/*.sh
 ```
 
 Configure `~/.claude/settings.json` with `worktree.baseRef = "head"`:
@@ -63,6 +63,17 @@ Nothing is forced. Add only the hooks you want to `~/.claude/settings.json`:
   }
 }
 ```
+
+### Koliz stop gate (koliz agent only)
+
+`hooks/koliz_stop_gate.sh` is registered in the frontmatter of `agents/koliz.md`, so it runs only while the koliz agent runs and needs no `settings.json` entry. The install step above copies it to `~/.claude/hooks/team/`. It needs `bash`, `git` and `jq`, so it does not run on native Windows.
+
+When the agent tries to finish in a git repository where source files changed, the gate:
+
+1. Blocks the stop unless the changed test paths include each of `unit`, `integration`, `system`, `functional` and `security` (in the path or file name, for example `tests/security/test_auth.py`).
+2. Runs lint, unit, integration, system, functional and security checks and blocks the stop on any failure, showing the last 40 lines of output. It finds the commands in `package.json` scripts (`lint`, `test:unit`, ..., `security`/`test:security`/`audit`), then in `Makefile` targets, and then for Python projects falls back to `ruff check .`, `pytest -m <category>` and `bandit` (plus `pip-audit -r requirements.txt` when that file exists). A check with no command counts as a failure.
+
+It does nothing when no source file changed, outside a git repository, or on the second stop attempt in a row (`stop_hook_active`), so it cannot loop.
 
 ### Windows
 
