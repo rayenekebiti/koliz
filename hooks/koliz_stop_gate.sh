@@ -15,10 +15,17 @@ block() { jq -n --arg r "$1" '{decision:"block",reason:$r}'; exit 0; }
 # otherwise new test files never show their category in the path.
 # -z: raw NUL-separated paths. Without it git quotes names with spaces or
 # non-ASCII characters ("src/my module.py"), and the quote hid the extension.
-# A rename/copy entry is followed by its old path, which is skipped.
-changed=$(git status --porcelain=v1 -z -uall | while IFS= read -r -d '' entry; do
-  printf '%s\n' "${entry:3}"
-  case ${entry:0:2} in R* | C*) IFS= read -r -d '' _ ;; esac
+# Porcelain v2 tags each record with its type, so a rename or copy (type 2,
+# followed by its original path) cannot be confused with a plain entry in either
+# status column. A rename counts by its new path.
+changed=$(git status --porcelain=v2 -z -uall | while IFS= read -r -d '' entry; do
+  case ${entry:0:1} in
+    1) printf '%s\n' "${entry#* * * * * * * * }" ;;           # 1 XY sub mH mI mW hH hI path
+    2) printf '%s\n' "${entry#* * * * * * * * * }"            # 2 XY sub mH mI mW hH hI Xscore path
+       IFS= read -r -d '' _ ;;                                # original path
+    u) printf '%s\n' "${entry#* * * * * * * * * * }" ;;       # u XY sub m1 m2 m3 mW h1 h2 h3 path
+    '?') printf '%s\n' "${entry:2}" ;;
+  esac
 done)
 [ -z "$changed" ] && exit 0
 testre='(^|/)(tests?|__tests__|spec|e2e)(/|$)|\.(test|spec)\.|(^|/)test_[^/]*\.py$|_test\.(go|py)$'
@@ -113,7 +120,10 @@ fi
 
 fail=""
 log=""
-BUDGET=840 # seconds, counted from hook start ($SECONDS)
+BUDGET=820 # seconds from hook start ($SECONDS); + 10 s kill grace stays under 900
+stepdir=$(mktemp -d "${TMPDIR:-/tmp}/koliz-gate-step.XXXXXX") \
+  || block "koliz-gate: could not create a private temp directory (mktemp), so the checks could not run. Ask the user."
+trap 'rm -rf "$stepdir"' EXIT
 # Check output is untrusted data (a test or dependency can print anything), so the
 # reason carries only a cleaned, capped excerpt inside markers; the full output
 # goes to a private log file.
@@ -132,7 +142,10 @@ run() { # name, candidate script names...
   left=$((BUDGET - SECONDS)); [ "$left" -gt 600 ] && left=600
   if [ "$left" -le 0 ]; then fail="$fail
 ## $name NOT RUN: the gate's ${BUDGET}s time budget is used up. Make the checks faster, or ask the user."; return; fi
-  out=$(timeout "$left" bash -c "$c" 2>&1); rc=$?
+  # Output goes to a file, not a pipe: a detached grandchild holding a pipe open
+  # would keep $(...) waiting past the timeout. -k: SIGKILL 10 s after SIGTERM.
+  timeout -k 10 "$left" bash -c "$c" > "$stepdir/out" 2>&1; rc=$?
+  out=$(cat "$stepdir/out")
   if [ $rc -ne 0 ]; then
     [ -z "$log" ] && log=$(mktemp "${TMPDIR:-/tmp}/koliz-gate.XXXXXX")
     printf '===== %s (%s, exit %s)\n%s\n' "$name" "$c" "$rc" "$out" >> "$log"

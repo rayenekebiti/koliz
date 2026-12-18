@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -278,6 +279,16 @@ class PhaseTwoIntegration(unittest.TestCase):
         self.assertIn("## lint FAILED", reason)
         for cat in CATEGORIES:
             self.assertIn(f"## {cat} NOT RUN: the gate's 2s time budget is used up", reason)
+
+    def test_a_detached_child_holding_the_output_does_not_stall_the_gate(self):
+        # The lint step leaves a background process that keeps the step's stdout
+        # open for 30 s. Reading output through a pipe would wait for it.
+        root = make_repo({"Makefile": makefile(lint="setsid sleep 30 & exit 1")})
+        add_change(root)
+        start = time.monotonic()
+        reason = gate(root, timeout=25)
+        self.assertLess(time.monotonic() - start, 20)
+        self.assertIn("## lint FAILED", reason)
 
     # Makefile path
     def test_makefile_with_all_targets_passing_allows_stop(self):
@@ -846,7 +857,8 @@ class FailureOutputIntegration(unittest.TestCase):
 def gate_without_tools(root):
     """Run the hook with a PATH that holds only bash, git, jq and coreutils, so no Python tool resolves."""
     bindir = tempfile.mkdtemp()
-    for tool in ("bash", "git", "jq", "timeout", "sed", "grep", "tail", "cat", "printf", "env", "dirname", "uname"):
+    coreutils = ("timeout", "sed", "grep", "tail", "cat", "printf", "env", "dirname", "uname", "mktemp", "rm")
+    for tool in ("bash", "git", "jq", *coreutils):
         found = shutil.which(tool)
         if found:
             os.symlink(found, os.path.join(bindir, tool))
@@ -896,7 +908,8 @@ class AgentSystem(unittest.TestCase):
         step_cap = int(re.search(r'\[ "\$left" -gt (\d+) \] && left=\1', script).group(1))
         self.assertLess(budget, timeout)
         self.assertLessEqual(step_cap, budget)
-        self.assertIn('timeout "$left" bash -c', script)
+        grace = int(re.search(r'timeout -k (\d+) "\$left" bash -c', script).group(1))
+        self.assertLess(budget + grace, timeout)
 
     def test_stop_hook_is_a_command_hook_with_a_status_message(self):
         self.assertIn("type: command", self.stop)
