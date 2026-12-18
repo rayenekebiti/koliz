@@ -29,16 +29,27 @@ done
 
 # ---- Phase 2: run suites (auto-detected)
 # Trust: the agent this gate polices must not be able to pass a check by
-# rewriting what the check runs (e.g. "test:unit": "true"). Like checks_gate.py,
-# only definitions committed at HEAD count: a build or test config file that
-# differs from HEAD blocks until it is committed (and so visible in review).
-git rev-parse -q --verify HEAD >/dev/null || block "koliz-gate: no commit yet, so the check definitions cannot be verified. Commit the build/test config (package.json, Makefile or pyproject.toml), then finish again."
-changed_cfg=""
-for f in package.json Makefile pyproject.toml pytest.ini setup.cfg tox.ini conftest.py; do
-  if [ -e "$f" ] && ! git diff --quiet HEAD -- "$f" 2>/dev/null; then changed_cfg="$changed_cfg $f"; fi
-  if [ -e "$f" ] && ! git cat-file -e "HEAD:$f" 2>/dev/null; then changed_cfg="$changed_cfg $f"; fi
+# rewriting what the check runs (e.g. "test:unit": "true"), and committing the
+# rewrite must not help either. Like checks_gate.py, the trusted baseline is the
+# remote default branch (origin/HEAD, origin/main, origin/master); HEAD is used
+# only when there is no remote. Any added, changed or deleted check-definition
+# file (tracked or untracked) versus that baseline blocks: changing what the
+# checks run needs a human to merge it into the default branch first.
+base=""
+for ref in origin/HEAD origin/main origin/master HEAD; do
+  if git rev-parse -q --verify "$ref^{commit}" >/dev/null 2>&1; then base=$ref; break; fi
 done
-[ -n "$changed_cfg" ] && block "koliz-gate: check definitions changed since HEAD in:${changed_cfg}. The gate only runs committed definitions; commit these files (they will show in review) or revert them, then finish again."
+[ -z "$base" ] && block "koliz-gate: no commit yet, so the check definitions cannot be verified. Commit the build/test config, then finish again."
+cfg_specs=(
+  package.json package-lock.json pnpm-lock.yaml yarn.lock .npmrc .yarnrc .yarnrc.yml
+  Makefile GNUmakefile makefile
+  pyproject.toml pytest.ini setup.cfg setup.py tox.ini ruff.toml .ruff.toml .bandit .flake8 mypy.ini
+  ':(glob)requirements*.txt' ':(glob)**/conftest.py'
+  ':(glob).eslintrc*' ':(glob)eslint.config.*' ':(glob)jest.config.*' ':(glob)vitest.config.*'
+  ':(glob)playwright.config.*' ':(glob)tsconfig*.json' ':(glob).koliz/**'
+)
+changed_cfg=$( { git diff --name-only "$base" -- "${cfg_specs[@]}"; git ls-files --others --exclude-standard -- "${cfg_specs[@]}"; } 2>/dev/null | sort -u | paste -sd ' ' -)
+[ -n "$changed_cfg" ] && block "koliz-gate: check definitions differ from the trusted baseline ($base) in: ${changed_cfg}. The gate only runs definitions from $base, and committing does not change that; revert these files, or stop and ask the user to review and merge the change into the default branch."
 
 if [ -f package.json ]; then
   pm=npm; [ -f pnpm-lock.yaml ] && pm=pnpm; [ -f yarn.lock ] && pm=yarn
