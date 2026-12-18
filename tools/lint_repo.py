@@ -26,7 +26,6 @@ from typing import Any
 
 PYTHON_DIRS: tuple[str, ...] = (
     "hooks",
-    "agy-plugin/hooks",
     "tools",
     "tests",
     "improve",

@@ -112,10 +112,10 @@ class FakeBinDirTests(unittest.TestCase):
     def test_shim_invocation_and_call_recording(self) -> None:
         shims = {
             "gh": 'echo "gh-out:$1:$2"',
-            "agy": (
+            "pyshim": (
                 "#!/usr/bin/env python3\n"
                 "import sys\n"
-                "print('agy-out:' + '|'.join(sys.argv[1:]))\n"
+                "print('pyshim-out:' + '|'.join(sys.argv[1:]))\n"
             ),
             "unused": "echo never",
         }
@@ -140,14 +140,14 @@ class FakeBinDirTests(unittest.TestCase):
             self.assertEqual(proc2.stdout.strip(), "gh-out:api:repos/owner/name")
 
             proc3 = subprocess.run(
-                ["agy", "plugin", "validate", "path with spaces"],
+                ["pyshim", "plugin", "validate", "path with spaces"],
                 env=env,
                 capture_output=True,
                 text=True,
                 check=True,
             )
             self.assertEqual(
-                proc3.stdout.strip(), "agy-out:plugin|validate|path with spaces"
+                proc3.stdout.strip(), "pyshim-out:plugin|validate|path with spaces"
             )
 
             self.assertEqual(
@@ -158,7 +158,7 @@ class FakeBinDirTests(unittest.TestCase):
                 ],
             )
             self.assertEqual(
-                bins.calls("agy"),
+                bins.calls("pyshim"),
                 [["plugin", "validate", "path with spaces"]],
             )
             self.assertEqual(bins.calls("unused"), [])

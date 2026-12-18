@@ -1,4 +1,4 @@
-"""Performance and latency budget tests for Claude and Gemini/Antigravity hot paths."""
+"""Performance and latency budget tests for Claude hot paths."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Callable, Mapping
 import unittest
@@ -148,72 +147,6 @@ class PreToolUseLatencyBudgetTests(unittest.TestCase):
             ),
         )
 
-    def test_agy_live_key_guard_cold_subprocess_p95_within_budget(self) -> None:
-        script = REPO_ROOT / "agy-plugin" / "hooks" / "agy_live_key_guard.py"
-        payload: dict[str, object] = {
-            "hookEventName": "PreToolUse",
-            "toolCall": {
-                "name": "write_file",
-                "args": {
-                    "Path": "app/config.py",
-                    "Content": "STRIPE_KEY = 'sk_test_1234567890abcdef'\n",
-                },
-            },
-        }
-
-        def invoke() -> None:
-            proc = _run_hook_subprocess(script, payload, cwd=REPO_ROOT / "agy-plugin")
-            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            out = json.loads(proc.stdout)
-            self.assertEqual(out.get("decision"), "allow")
-
-        p95_ms = measure_p95_ms(invoke, runs=PRETOOL_RUNS)
-        self.assertLessEqual(
-            p95_ms,
-            self.budget_ms,
-            msg=(
-                f"agy-plugin/hooks/agy_live_key_guard.py cold-subprocess p95 {p95_ms:.1f}ms "
-                f"exceeded budget {self.budget_ms:.1f}ms (multiplier={self.multiplier})"
-            ),
-        )
-
-    def test_agy_readonly_guard_cold_subprocess_p95_within_budget(self) -> None:
-        script = REPO_ROOT / "agy-plugin" / "hooks" / "agy_readonly_guard.py"
-        payload: dict[str, object] = {
-            "hookEventName": "PreToolUse",
-            "conversationId": "perf-child-1",
-            "rootConversationId": "perf-root-1",
-            "toolCall": {
-                "name": "run_command",
-                "args": {"CommandLine": "git status"},
-            },
-        }
-
-        with tempfile.TemporaryDirectory(prefix="dd-perf-role-") as role_dir:
-            env = {"AGY_ROLE_STATE_DIR": role_dir}
-
-            def invoke() -> None:
-                proc = _run_hook_subprocess(
-                    script,
-                    payload,
-                    cwd=REPO_ROOT / "agy-plugin",
-                    env=env,
-                )
-                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-                out = json.loads(proc.stdout)
-                self.assertEqual(out.get("decision"), "allow")
-
-            p95_ms = measure_p95_ms(invoke, runs=PRETOOL_RUNS)
-
-        self.assertLessEqual(
-            p95_ms,
-            self.budget_ms,
-            msg=(
-                f"agy-plugin/hooks/agy_readonly_guard.py cold-subprocess p95 {p95_ms:.1f}ms "
-                f"exceeded budget {self.budget_ms:.1f}ms (multiplier={self.multiplier})"
-            ),
-        )
-
     def test_claude_test_integrity_guard_cold_subprocess_p95_within_budget(self) -> None:
         script = REPO_ROOT / "hooks" / "test_integrity_guard.py"
         cases: list[tuple[str, dict[str, object]]] = [
@@ -256,55 +189,6 @@ class PreToolUseLatencyBudgetTests(unittest.TestCase):
                         f"exceeded budget {self.budget_ms:.1f}ms (multiplier={self.multiplier})"
                     ),
                 )
-
-    def test_agy_test_integrity_guard_cold_subprocess_p95_within_budget(self) -> None:
-        script = REPO_ROOT / "agy-plugin" / "hooks" / "agy_test_integrity_guard.py"
-        cases: list[tuple[str, dict[str, object]]] = [
-            (
-                "non-test write_file",
-                {
-                    "hookEventName": "PreToolUse",
-                    "cwd": str(REPO_ROOT),
-                    "toolCall": {
-                        "name": "write_file",
-                        "args": {
-                            "Path": "app/service.py",
-                            "Content": "def compute(x: int) -> int:\n    return x + 1\n",
-                        },
-                    },
-                },
-            ),
-            (
-                "benign run_command",
-                {
-                    "hookEventName": "PreToolUse",
-                    "cwd": str(REPO_ROOT),
-                    "toolCall": {
-                        "name": "run_command",
-                        "args": {"CommandLine": "git status"},
-                    },
-                },
-            ),
-        ]
-
-        for label, payload in cases:
-            with self.subTest(case=label):
-                def invoke() -> None:
-                    proc = _run_hook_subprocess(script, payload, cwd=REPO_ROOT / "agy-plugin")
-                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-                    out = json.loads(proc.stdout)
-                    self.assertEqual(out.get("decision"), "allow")
-
-                p95_ms = measure_p95_ms(invoke, runs=PRETOOL_RUNS)
-                self.assertLessEqual(
-                    p95_ms,
-                    self.budget_ms,
-                    msg=(
-                        f"agy-plugin/hooks/agy_test_integrity_guard.py ({label}) cold-subprocess p95 "
-                        f"{p95_ms:.1f}ms exceeded budget {self.budget_ms:.1f}ms (multiplier={self.multiplier})"
-                    ),
-                )
-
 
 class LintRepoLatencyBudgetTests(unittest.TestCase):
     def setUp(self) -> None:

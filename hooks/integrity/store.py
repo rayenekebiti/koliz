@@ -47,9 +47,6 @@ def _project_id(git_root: str) -> str:
 AGENT_ENV_MARKERS: tuple[str, ...] = (
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
-    "ANTIGRAVITY_AGENT",
-    "AGY_AGENT",
-    "AGY_CONVERSATION_ID",
 )
 
 

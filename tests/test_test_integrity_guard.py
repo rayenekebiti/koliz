@@ -335,7 +335,6 @@ class TestIntegrityGuardPreToolTests(unittest.TestCase):
                 ("Edit", {"file_path": "~/.claude/agents/team-lead.md", "old_string": "a", "new_string": "b"}),
                 ("Write", {"file_path": "~/.claude/settings.json", "content": "{}"}),
                 ("Write", {"file_path": "~/.claude/hooks-state/loop.json", "content": "{}"}),
-                ("Write", {"file_path": "~/.gemini/config/plugins/development-department/hooks.json", "content": "{}"}),
                 ("Write", {"file_path": f"{state_dir}/overrides/evil.json", "content": "{}"}),
                 ("Write", {"file_path": f"{evidence_dir}/fake.json", "content": "{}"}),
                 ("NotebookEdit", {"notebook_path": "~/.claude/hooks/team/nb.ipynb", "new_source": "x"}),

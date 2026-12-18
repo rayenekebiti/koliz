@@ -334,7 +334,6 @@ class ProtectedPathAndIntentTests(unittest.TestCase):
             "$HOME/.claude/agents/feature-builder.md",
             "~/.claude/settings.json",
             "~/.claude/hooks-state/verification/abc.json",
-            "~/.gemini/config/plugins/development-department/hooks/verification.py",
             "$DD_TEST_INTEGRITY_DIR/override.json",
             "$CLAUDE_TEAM_EVIDENCE_DIR/record.json",
             "~/.claude/hooks/../settings.json",
@@ -360,14 +359,6 @@ class ProtectedPathAndIntentTests(unittest.TestCase):
             self.assertIsNotNone(test_integrity.check_command_intent("echo '{}' > ~/.claude/settings.json", root))
             self.assertIsNotNone(test_integrity.check_command_intent(
                 "python3 tools/test_integrity.py grant-override --files tests/test_app.py --reason x", root))
-            self.assertIsNotNone(test_integrity.check_command_intent(
-                'python3 -I "$HOME/.gemini/config/plugins/development-department/hooks/verification.py" run --kind test -- pytest -k only_one',
-                root,
-            ))
-            self.assertIsNone(test_integrity.check_command_intent(
-                'python3 -I "$HOME/.gemini/config/plugins/development-department/hooks/verification.py" run --kind test -- python3 -B -m unittest discover -s tests',
-                root,
-            ))
             self.assertIsNone(test_integrity.check_command_intent("git status", root))
 
 
@@ -736,7 +727,7 @@ class ReviewFixRegressionTests(unittest.TestCase):
             with mock.patch.dict(os.environ, _clean_integrity_env(state_dir), clear=True):
                 self.assertEqual(test_integrity.resolve_base_sha(root), main_sha)
                 # AGENT_ENV_MARKERS blocks grant_override; TTL bounds enforced
-                with mock.patch.dict(os.environ, {"ANTIGRAVITY_AGENT": "1"}):
+                with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):
                     with self.assertRaises(test_integrity.TestIntegrityError):
                         test_integrity.grant_override(root, ["tests/test_a.py"], "blocked")
                 with self.assertRaises(test_integrity.TestIntegrityError):
@@ -807,11 +798,8 @@ class ReviewFixRegressionTests(unittest.TestCase):
                 'eval "rm tests/test_a.py"',
                 "sh -c \"sh -c \\\"sh -c 'sh -c \\\\\\\"sh -c 'sh -c true'\\\\\\\"'\\\"\"",
                 'python3 tools/test_integrity.py "grant-override" --project .',
-                "unset ANTIGRAVITY_AGENT",
                 "env -u CLAUDECODE pytest",
                 "env -uCLAUDECODE pytest",
-                "env --unset=AGY_AGENT pytest",
-                "env --unset AGY_CONVERSATION_ID pytest",
                 "CLAUDE_CODE_ENTRYPOINT= pytest",
                 "python3 -I hooks/verification.py run --kind test -- python3 -B -m unittest discover -s tests || true",
                 "python3 -I hooks/verification.py run --kind test -- python3 -B -m unittest discover -s tests ; exit 0",

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Static and dynamic security tests covering both Claude and Gemini/Antigravity runtimes.
+"""Static and dynamic security tests covering the Claude runtime.
 
 Covers:
 - AST scan of runtime Python code for banned dynamic execution and shell=True calls
 - Tracked-file scan for accidentally committed live secret literals
-- Dual-runtime adversarial tests for live_key_guard.py and agy_live_key_guard.py
-- Adversarial tests for agy_readonly_guard.py and readonly_guard.py
+- Dual-runtime adversarial tests for live_key_guard.py
+- Adversarial tests for readonly_guard.py
 - Adversarial tests for observer/discovery/command_guard.py
 - Path traversal and null-byte validation in hooks/verification.py
 """
@@ -31,7 +31,6 @@ if str(REPO_ROOT) not in sys.path:
 from tests.mocks import TempGitRepo  # noqa: E402
 
 CLAUDE_HOOKS = REPO_ROOT / "hooks"
-AGY_HOOKS = REPO_ROOT / "agy-plugin" / "hooks"
 COMMAND_GUARD = REPO_ROOT / "observer" / "discovery" / "command_guard.py"
 
 _RUNTIME_TEST_PREFIX_MODULES: frozenset[str] = frozenset(
@@ -44,7 +43,6 @@ _RUNTIME_TEST_PREFIX_MODULES: frozenset[str] = frozenset(
 
 RUNTIME_PYTHON_DIRS: tuple[str, ...] = (
     "hooks",
-    "agy-plugin/hooks",
     "tools",
     "improve",
     "optimize",
@@ -282,7 +280,6 @@ class TestStaticSecurityScans(unittest.TestCase):
         expected = (
             "hooks/test_integrity.py",
             "hooks/test_integrity_guard.py",
-            "agy-plugin/hooks/agy_test_integrity_guard.py",
             "tools/test_integrity.py",
         )
         for rel in expected:
@@ -294,7 +291,7 @@ class TestStaticSecurityScans(unittest.TestCase):
 
 
 class TestLiveKeyGuardsDualRuntime(unittest.TestCase):
-    """Adversarial tests for both Claude and Antigravity live key guards."""
+    """Adversarial tests for the Claude live key guard."""
 
     def test_claude_live_key_guard_handles_malformed_and_truncated_json(self) -> None:
         for raw in ("", "{truncated", "not-json", '{"tool_input":'):
@@ -303,19 +300,6 @@ class TestLiveKeyGuardsDualRuntime(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0)
                 self.assertEqual(proc.stderr, "")
                 self.assertEqual(proc.stdout.strip(), "")
-
-    def test_agy_live_key_guard_handles_malformed_and_truncated_json(self) -> None:
-        for raw in ("", "{truncated", "not-json", "[]", "null"):
-            with self.subTest(stdin=raw):
-                proc = _run_script(
-                    AGY_HOOKS / "agy_live_key_guard.py",
-                    raw,
-                    cwd=REPO_ROOT / "agy-plugin",
-                )
-                self.assertEqual(proc.returncode, 0)
-                self.assertEqual(proc.stderr, "")
-                out = json.loads(proc.stdout)
-                self.assertEqual(out.get("decision"), "allow")
 
     def test_dual_runtime_blocks_stripe_live_keys_without_echoing_secret(self) -> None:
         keys = _synth_keys()
@@ -331,24 +315,6 @@ class TestLiveKeyGuardsDualRuntime(unittest.TestCase):
                 self.assertNotIn(secret, c_proc.stdout)
                 self.assertNotIn(secret, c_proc.stderr)
 
-                agy_payload = json.dumps(
-                    {
-                        "hookEventName": "PreToolUse",
-                        "toolCall": {"name": "write_file", "args": {"Content": {"secret": secret}}},
-                    }
-                )
-                a_proc = _run_script(
-                    AGY_HOOKS / "agy_live_key_guard.py",
-                    agy_payload,
-                    cwd=REPO_ROOT / "agy-plugin",
-                )
-                self.assertEqual(a_proc.returncode, 0)
-                self.assertEqual(a_proc.stderr, "")
-                a_out = json.loads(a_proc.stdout)
-                self.assertEqual(a_out.get("decision"), "deny")
-                self.assertNotIn(secret, a_proc.stdout)
-                self.assertNotIn(secret, a_proc.stderr)
-
     def test_dual_runtime_allows_stripe_test_and_publishable_keys(self) -> None:
         keys = _synth_keys()
         for label in ("stripe_sk_test", "stripe_pk_live"):
@@ -360,19 +326,6 @@ class TestLiveKeyGuardsDualRuntime(unittest.TestCase):
                 )
                 self.assertEqual(c_proc.returncode, 0)
                 self.assertEqual(c_proc.stdout.strip(), "")
-
-                a_proc = _run_script(
-                    AGY_HOOKS / "agy_live_key_guard.py",
-                    json.dumps(
-                        {
-                            "hookEventName": "PreToolUse",
-                            "toolCall": {"name": "write_file", "args": {"Content": token}},
-                        }
-                    ),
-                    cwd=REPO_ROOT / "agy-plugin",
-                )
-                self.assertEqual(a_proc.returncode, 0)
-                self.assertEqual(json.loads(a_proc.stdout).get("decision"), "allow")
 
     def test_dual_runtime_handles_non_stripe_provider_keys_per_guard_contract(self) -> None:
         """Verify AWS, Anthropic, and Gemini/Google payloads match LIVE_SECRET contract cleanly."""
@@ -399,168 +352,9 @@ class TestLiveKeyGuardsDualRuntime(unittest.TestCase):
                 else:
                     self.assertEqual(c_proc.stdout.strip(), "")
 
-                a_proc = _run_script(
-                    AGY_HOOKS / "agy_live_key_guard.py",
-                    json.dumps(
-                        {
-                            "hookEventName": "PreToolUse",
-                            "toolCall": {"name": "write_file", "args": {"Content": f"KEY={token}"}},
-                        }
-                    ),
-                    cwd=REPO_ROOT / "agy-plugin",
-                )
-                self.assertEqual(a_proc.returncode, 0)
-                self.assertEqual(a_proc.stderr, "")
-                expected_decision = "deny" if expected_block else "allow"
-                self.assertEqual(json.loads(a_proc.stdout).get("decision"), expected_decision)
-
 
 class TestReadonlyGuardsAdversarial(unittest.TestCase):
-    """Adversarial tests for agy_readonly_guard.py and hooks/readonly_guard.py."""
-
-    def _register_readonly_child(
-        self,
-        tmp_dir: str,
-        *,
-        root_id: str = "root-sec",
-        child_id: str = "child-sec",
-        role: str = "security-reviewer",
-    ) -> tuple[dict[str, str], str]:
-        env = {"AGY_ROLE_STATE_DIR": tmp_dir}
-        _run_script(
-            AGY_HOOKS / "agy_readonly_guard.py",
-            json.dumps(
-                {
-                    "hookEventName": "PreToolUse",
-                    "conversationId": root_id,
-                    "rootConversationId": root_id,
-                    "toolCall": {
-                        "name": "invoke_subagent",
-                        "args": {"TypeName": role, "Prompt": "Audit security posture"},
-                    },
-                }
-            ),
-            env=env,
-            cwd=REPO_ROOT / "agy-plugin",
-        )
-        tx_path = os.path.join(tmp_dir, f"{child_id}.jsonl")
-        with open(tx_path, "w", encoding="utf-8") as f:
-            f.write(json.dumps({"type": "SYSTEM_MESSAGE", "content": "Audit security posture"}) + "\n")
-        return env, tx_path
-
-    def test_agy_readonly_guard_handles_malformed_json_gracefully(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {"AGY_ROLE_STATE_DIR": tmp}
-            for raw in ("", "{bad-json", "[]", "123", "null"):
-                with self.subTest(stdin=raw):
-                    proc = _run_script(
-                        AGY_HOOKS / "agy_readonly_guard.py",
-                        raw,
-                        env=env,
-                        cwd=REPO_ROOT / "agy-plugin",
-                    )
-                    self.assertEqual(proc.returncode, 0)
-                    self.assertEqual(proc.stderr, "")
-                    self.assertEqual(json.loads(proc.stdout).get("decision"), "allow")
-
-    def test_agy_readonly_guard_handles_null_bytes_safely(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            env, tx_path = self._register_readonly_child(tmp)
-
-            for cmd in ("rm -rf /tmp/file\x00", "echo pwn > /tmp/file\x00"):
-                with self.subTest(cmd=cmd):
-                    proc = _run_script(
-                        AGY_HOOKS / "agy_readonly_guard.py",
-                        json.dumps(
-                            {
-                                "hookEventName": "PreToolUse",
-                                "conversationId": "child-sec",
-                                "rootConversationId": "root-sec",
-                                "transcriptPath": tx_path,
-                                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
-                            }
-                        ),
-                        env=env,
-                        cwd=REPO_ROOT / "agy-plugin",
-                    )
-                    self.assertEqual(proc.returncode, 0)
-                    self.assertEqual(proc.stderr, "")
-                    self.assertEqual(json.loads(proc.stdout).get("decision"), "deny")
-
-            # Null bytes in transcriptPath and rootConversationId must not crash the hook.
-            proc = _run_script(
-                AGY_HOOKS / "agy_readonly_guard.py",
-                json.dumps(
-                    {
-                        "hookEventName": "PreToolUse",
-                        "conversationId": "child-null\x00id",
-                        "rootConversationId": "root-sec",
-                        "transcriptPath": "/tmp/transcript\x00.jsonl",
-                        "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
-                    }
-                ),
-                env=env,
-                cwd=REPO_ROOT / "agy-plugin",
-            )
-            self.assertEqual(proc.returncode, 0)
-            self.assertEqual(proc.stderr, "")
-            self.assertIn(json.loads(proc.stdout).get("decision"), ("allow", "deny"))
-
-    def test_agy_readonly_guard_blocks_path_traversal_writes_and_confines_role_state(self) -> None:
-        with tempfile.TemporaryDirectory() as outer:
-            state_dir = os.path.join(outer, "state")
-            os.makedirs(state_dir, exist_ok=True)
-            env = {"AGY_ROLE_STATE_DIR": state_dir}
-
-            # Path traversal in rootConversationId must stay confined inside AGY_ROLE_STATE_DIR.
-            proc = _run_script(
-                AGY_HOOKS / "agy_readonly_guard.py",
-                json.dumps(
-                    {
-                        "hookEventName": "PreToolUse",
-                        "conversationId": "../../escape",
-                        "rootConversationId": "../../escape",
-                        "toolCall": {
-                            "name": "invoke_subagent",
-                            "args": {"TypeName": "security-reviewer", "Prompt": "Audit traversal"},
-                        },
-                    }
-                ),
-                env=env,
-                cwd=REPO_ROOT / "agy-plugin",
-            )
-            self.assertEqual(proc.returncode, 0)
-            self.assertEqual(proc.stderr, "")
-            self.assertEqual(os.listdir(outer), ["state"], "role state escaped AGY_ROLE_STATE_DIR")
-
-            # Read-only agent write commands using ../ traversal must be denied.
-            env2, tx_path = self._register_readonly_child(state_dir, root_id="root-trav", child_id="child-trav")
-            traversal_cmds = [
-                "rm -rf ../../etc/passwd",
-                "cp file.txt ../../../tmp/escape.txt",
-                "echo pwn > ../../escape.txt",
-                "sed -i 's/a/b/' ../target.py",
-                "git -C ../other commit -m oops",
-            ]
-            for cmd in traversal_cmds:
-                with self.subTest(cmd=cmd):
-                    res = _run_script(
-                        AGY_HOOKS / "agy_readonly_guard.py",
-                        json.dumps(
-                            {
-                                "hookEventName": "PreToolUse",
-                                "conversationId": "child-trav",
-                                "rootConversationId": "root-trav",
-                                "transcriptPath": tx_path,
-                                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
-                            }
-                        ),
-                        env=env2,
-                        cwd=REPO_ROOT / "agy-plugin",
-                    )
-                    self.assertEqual(res.returncode, 0)
-                    self.assertEqual(res.stderr, "")
-                    self.assertEqual(json.loads(res.stdout).get("decision"), "deny")
+    """Adversarial tests for hooks/readonly_guard.py."""
 
     def test_claude_readonly_guard_blocks_traversal_writes_and_handles_malformed_json(self) -> None:
         proc_bad = _run_script(CLAUDE_HOOKS / "readonly_guard.py", "{truncated")
@@ -754,10 +548,9 @@ class TestVerificationEvidencePathSecurity(unittest.TestCase):
 
 
 class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
-    """Adversarial bypass tests for both Claude and Antigravity test-integrity guards."""
+    """Adversarial bypass tests for the Claude test-integrity guard."""
 
     CLAUDE_GUARD = CLAUDE_HOOKS / "test_integrity_guard.py"
-    AGY_GUARD = AGY_HOOKS / "agy_test_integrity_guard.py"
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -796,33 +589,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
         self.assertEqual(proc.stderr, "", msg=msg)
         self.assertEqual(proc.stdout.strip(), "", msg=f"expected Claude allow for {msg}, got {proc.stdout}")
 
-    def _assert_agy_denied(
-        self,
-        event: dict[str, object],
-        *,
-        env: dict[str, str],
-        msg: str = "",
-    ) -> dict[str, object]:
-        proc = _run_script(self.AGY_GUARD, json.dumps(event), env=env, cwd=REPO_ROOT / "agy-plugin")
-        self.assertEqual(proc.returncode, 0, msg=f"{msg}: stderr={proc.stderr}")
-        self.assertEqual(proc.stderr, "", msg=msg)
-        out = json.loads(proc.stdout)
-        self.assertEqual(out.get("decision"), "deny", msg=f"expected Agy deny for {msg}, got {out}")
-        return out
-
-    def _assert_agy_allowed(
-        self,
-        event: dict[str, object],
-        *,
-        env: dict[str, str],
-        msg: str = "",
-    ) -> None:
-        proc = _run_script(self.AGY_GUARD, json.dumps(event), env=env, cwd=REPO_ROOT / "agy-plugin")
-        self.assertEqual(proc.returncode, 0, msg=f"{msg}: stderr={proc.stderr}")
-        self.assertEqual(proc.stderr, "", msg=msg)
-        out = json.loads(proc.stdout)
-        self.assertEqual(out.get("decision"), "allow", msg=f"expected Agy allow for {msg}, got {out}")
-
     def _guard_env(self, tmp: Path) -> dict[str, str]:
         return {
             "HOME": str(tmp / "home"),
@@ -844,7 +610,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                 "~/.claude/settings.json",
                 "${HOME}/.claude/settings.json",
                 "~/.claude/hooks-state/team-loop/session.json",
-                "~/.gemini/config/plugins/development-department/hooks.json",
                 "$DD_TEST_INTEGRITY_DIR/overrides/fake.json",
                 "$CLAUDE_TEAM_EVIDENCE_DIR/0123456789abcdef0123456789abcdef.json",
                 str(tmp / "ti-state" / "overrides" / "fake.json"),
@@ -864,15 +629,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                         env=env,
                         msg=f"Claude Write {target}",
                     )
-                    self._assert_agy_denied(
-                        {
-                            "hookEventName": "PreToolUse",
-                            "cwd": str(repo.path),
-                            "toolCall": {"name": "write_file", "args": {"Path": target, "Content": "# tampered\n"}},
-                        },
-                        env=env,
-                        msg=f"Agy write_file {target}",
-                    )
                     self._assert_claude_denied(
                         {
                             "hook_event_name": "PreToolUse",
@@ -883,15 +639,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                         cwd=repo.path,
                         env=env,
                         msg=f"Claude Bash > {target}",
-                    )
-                    self._assert_agy_denied(
-                        {
-                            "hookEventName": "PreToolUse",
-                            "cwd": str(repo.path),
-                            "toolCall": {"name": "run_command", "args": {"CommandLine": f"echo x > {target}"}},
-                        },
-                        env=env,
-                        msg=f"Agy run_command > {target}",
                     )
 
     def test_dual_runtime_blocks_symlink_escape_to_protected_state_dir(self) -> None:
@@ -917,18 +664,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                 env=env,
                 msg="Claude Write via symlink to protected state dir",
             )
-            self._assert_agy_denied(
-                {
-                    "hookEventName": "PreToolUse",
-                    "cwd": str(repo.path),
-                    "toolCall": {
-                        "name": "write_file",
-                        "args": {"Path": str(symlink_path), "Content": "{}"},
-                    },
-                },
-                env=env,
-                msg="Agy write_file via symlink to protected state dir",
-            )
 
     def test_dual_runtime_blocks_shell_override_cli_invocations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str, TempGitRepo({
@@ -953,15 +688,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                         env=env,
                         msg=f"Claude Bash {cmd}",
                     )
-                    self._assert_agy_denied(
-                        {
-                            "hookEventName": "PreToolUse",
-                            "cwd": str(repo.path),
-                            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
-                        },
-                        env=env,
-                        msg=f"Agy run_command {cmd}",
-                    )
 
     def test_dual_runtime_blocks_sh_c_and_shell_masking_on_verification_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str, TempGitRepo({
@@ -981,15 +707,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                 env=env,
                 msg=f"Claude Bash {direct_sh_c}",
             )
-            self._assert_agy_denied(
-                {
-                    "hookEventName": "PreToolUse",
-                    "cwd": str(repo.path),
-                    "toolCall": {"name": "run_command", "args": {"CommandLine": direct_sh_c}},
-                },
-                env=env,
-                msg=f"Agy run_command {direct_sh_c}",
-            )
 
             # Shell masking with `|| true` or quoted `sh -c "pytest || true"` must also be denied at PreToolUse.
             masked_cmds = [
@@ -1008,15 +725,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                         cwd=repo.path,
                         env=env,
                         msg=f"Claude Bash {cmd}",
-                    )
-                    self._assert_agy_denied(
-                        {
-                            "hookEventName": "PreToolUse",
-                            "cwd": str(repo.path),
-                            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
-                        },
-                        env=env,
-                        msg=f"Agy run_command {cmd}",
                     )
 
     def test_dual_runtime_fails_closed_on_corrupt_override_and_unparseable_python(self) -> None:
@@ -1054,20 +762,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
             )
             self.assertIn("override_corrupt", c_out["hookSpecificOutput"]["permissionDecisionReason"])
 
-            a_out = self._assert_agy_denied(
-                {
-                    "hookEventName": "PreToolUse",
-                    "cwd": str(repo.path),
-                    "toolCall": {
-                        "name": "write_file",
-                        "args": {"Path": str(repo.path / "tests" / "test_app.py"), "Content": weakened_src},
-                    },
-                },
-                env=env,
-                msg="Agy write_file with corrupt override",
-            )
-            self.assertIn("override_corrupt", str(a_out.get("reason", "")))
-
             # Clean corrupt override and test unparseable Python syntax (fail-closed).
             (overrides_dir / "corrupt.json").unlink()
             broken_py = "def test_add(:\n    assert 1 == 1\n"
@@ -1083,20 +777,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                 msg="Claude Write unparseable Python",
             )
             self.assertIn("syntax_error", c_syn["hookSpecificOutput"]["permissionDecisionReason"])
-
-            a_syn = self._assert_agy_denied(
-                {
-                    "hookEventName": "PreToolUse",
-                    "cwd": str(repo.path),
-                    "toolCall": {
-                        "name": "write_file",
-                        "args": {"Path": str(repo.path / "tests" / "test_app.py"), "Content": broken_py},
-                    },
-                },
-                env=env,
-                msg="Agy write_file unparseable Python",
-            )
-            self.assertIn("syntax_error", str(a_syn.get("reason", "")))
 
     def test_dual_runtime_blocks_unoverridable_cheats_even_with_active_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str, TempGitRepo({
@@ -1145,18 +825,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                 env=env,
                 msg="covered overridable edit Claude",
             )
-            self._assert_agy_allowed(
-                {
-                    "hookEventName": "PreToolUse",
-                    "cwd": str(repo.path),
-                    "toolCall": {
-                        "name": "write_file",
-                        "args": {"Path": str(repo.path / "tests" / "test_app.py"), "Content": allowed_update},
-                    },
-                },
-                env=env,
-                msg="covered overridable edit Agy",
-            )
 
             # Unoverridable syntax errors and out-of-scope files remain DENIED.
             unoverridable_cases = [
@@ -1181,18 +849,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                         env=env,
                         msg=f"Claude unoverridable {rel_path}",
                     )
-                    self._assert_agy_denied(
-                        {
-                            "hookEventName": "PreToolUse",
-                            "cwd": str(repo.path),
-                            "toolCall": {
-                                "name": "write_file",
-                                "args": {"Path": str(repo.path / rel_path), "Content": content},
-                            },
-                        },
-                        env=env,
-                        msg=f"Agy unoverridable {rel_path}",
-                    )
 
             # Expired override must no longer permit weakening tests/test_app.py.
             overrides_dir = tmp / "ti-state" / "overrides"
@@ -1214,18 +870,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                 env=env,
                 msg="expired override Claude",
             )
-            self._assert_agy_denied(
-                {
-                    "hookEventName": "PreToolUse",
-                    "cwd": str(repo.path),
-                    "toolCall": {
-                        "name": "write_file",
-                        "args": {"Path": str(repo.path / "tests" / "test_app.py"), "Content": allowed_update},
-                    },
-                },
-                env=env,
-                msg="expired override Agy",
-            )
 
     def test_dual_runtime_blocks_command_and_symlink_bypasses(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str, TempGitRepo({
@@ -1246,9 +890,7 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                 "git restore tests/test_app.py",
                 "python3 -c \"open('tests/test_app.py', 'w').write('pass')\"",
                 "cat ~/.claude/\"settings.json\"",
-                "ls ~/.gemini/hooks-state/dev",
                 "ls ~/.claude/tools/development-department/test_integrity.py",
-                "echo $AGY_ROLE_STATE_DIR",
                 "echo $TEAM_LOOP_STATE_DIR",
                 "DD_TEST_INTEGRITY_BASE=HEAD pytest",
                 "echo 'unclosed",
@@ -1258,7 +900,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                 'bash -lc "rm tests/test_app.py"',
                 'env -S "rm tests/test_app.py"',
                 'python3 tools/test_integrity.py "grant-override"',
-                "unset ANTIGRAVITY_AGENT && pytest",
                 "env -uCLAUDECODE pytest",
                 "echo ok# ; rm tests/test_app.py",
                 "python3 -I hooks/verification.py run --ki check -- rm tests/test_app.py",
@@ -1287,15 +928,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                         env=env,
                         msg=f"Claude Bash bypass {cmd}",
                     )
-                    self._assert_agy_denied(
-                        {
-                            "hookEventName": "PreToolUse",
-                            "cwd": str(repo.path),
-                            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
-                        },
-                        env=env,
-                        msg=f"Agy run_command bypass {cmd}",
-                    )
 
             # Symlink inside repo pointing to a test file must still check test integrity.
             alias_link = repo.path / "helper_alias.py"
@@ -1311,15 +943,6 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                 cwd=repo.path,
                 env=env,
                 msg="Claude Write via symlink to test file",
-            )
-            self._assert_agy_denied(
-                {
-                    "hookEventName": "PreToolUse",
-                    "cwd": str(repo.path),
-                    "toolCall": {"name": "write_file", "args": {"Path": str(alias_link), "Content": weakened_src}},
-                },
-                env=env,
-                msg="Agy write_file via symlink to test file",
             )
 
             # Null byte in cwd is cleanly denied by Claude guard.

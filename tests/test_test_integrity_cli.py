@@ -22,9 +22,6 @@ CORE_PATH = os.path.join(REPO_ROOT, "hooks", "test_integrity.py")
 AGENT_ENV_MARKERS: tuple[str, ...] = (
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
-    "ANTIGRAVITY_AGENT",
-    "AGY_AGENT",
-    "AGY_CONVERSATION_ID",
 )
 
 
@@ -437,24 +434,7 @@ class TestIntegrityCli(unittest.TestCase):
             idir = os.path.join(tmp, "integrity")
             _init_repo(repo)
 
-            # 1. Antigravity layout: ~/.gemini/config/plugins/development-department/{tools,hooks}
-            agy_base = os.path.join(tmp, "home", ".gemini", "config", "plugins", "development-department")
-            os.makedirs(os.path.join(agy_base, "tools"), exist_ok=True)
-            os.makedirs(os.path.join(agy_base, "hooks"), exist_ok=True)
-            agy_cli = os.path.join(agy_base, "tools", "test_integrity.py")
-            shutil.copy2(CLI_PATH, agy_cli)
-            shutil.copy2(CORE_PATH, os.path.join(agy_base, "hooks", "test_integrity.py"))
-
-            r_agy = _run_cli(
-                ["status", "--project", repo, "--json"],
-                integrity_dir=idir,
-                script_path=agy_cli,
-                extra_env={"HOME": os.path.join(tmp, "home")},
-            )
-            self.assertEqual(r_agy.returncode, 0, r_agy.stderr)
-            self.assertTrue(json.loads(r_agy.stdout)["summary"]["clean"])
-
-            # 2. Real install.sh Claude Code layout: ~/.claude/tools/development-department/test_integrity.py + ~/.claude/hooks/team/test_integrity.py
+            # 1. Real install.sh Claude Code layout: ~/.claude/tools/development-department/test_integrity.py + ~/.claude/hooks/team/test_integrity.py
             claude_home = os.path.join(tmp, "home-claude")
             claude_tools = os.path.join(claude_home, ".claude", "tools", "development-department")
             claude_hooks = os.path.join(claude_home, ".claude", "hooks", "team")
@@ -473,7 +453,7 @@ class TestIntegrityCli(unittest.TestCase):
             self.assertEqual(r_claude.returncode, 0, r_claude.stderr)
             self.assertTrue(json.loads(r_claude.stdout)["summary"]["clean"])
 
-            # 3. Also verify ~/.claude/hooks/team lookup via HOME even when CLI is invoked via a symlink elsewhere
+            # 2. Also verify ~/.claude/hooks/team lookup via HOME even when CLI is invoked via a symlink elsewhere
             symlink_cli = os.path.join(tmp, "dd-test-integrity")
             os.symlink(claude_cli, symlink_cli)
             r_sym = _run_cli(

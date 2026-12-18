@@ -66,7 +66,7 @@ def _expand_home_and_env(text: str) -> str:
         _replace_tilde_user,
         expanded,
     )
-    for var in ("KOLIZ_INTEGRITY_DIR", "DD_TEST_INTEGRITY_DIR", "CLAUDE_TEAM_EVIDENCE_DIR", "TEAM_LOOP_STATE_DIR", "AGY_ROLE_STATE_DIR"):
+    for var in ("KOLIZ_INTEGRITY_DIR", "DD_TEST_INTEGRITY_DIR", "CLAUDE_TEAM_EVIDENCE_DIR", "TEAM_LOOP_STATE_DIR"):
         val = os.environ.get(var)
         if val:
             expanded = expanded.replace(f"${{{var}}}", val).replace(f"${var}", val)
@@ -87,11 +87,6 @@ def _protected_prefixes() -> list[tuple[str, str]]:
                     "~/.claude/tools/development-department/",
                 ),
                 (
-                    os.path.normpath(os.path.join(base, ".gemini", "config", "plugins", "development-department")),
-                    "~/.gemini/config/plugins/development-department/",
-                ),
-                (os.path.normpath(os.path.join(base, ".gemini", "hooks-state")), "~/.gemini/hooks-state/"),
-                (
                     os.path.normpath(os.path.join(base, ".config", "development-department", "test-integrity")),
                     "~/.config/development-department/test-integrity/",
                 ),
@@ -107,7 +102,6 @@ def _protected_prefixes() -> list[tuple[str, str]]:
         ("DD_TEST_INTEGRITY_DIR", "$DD_TEST_INTEGRITY_DIR"),
         ("CLAUDE_TEAM_EVIDENCE_DIR", "$CLAUDE_TEAM_EVIDENCE_DIR"),
         ("TEAM_LOOP_STATE_DIR", "$TEAM_LOOP_STATE_DIR"),
-        ("AGY_ROLE_STATE_DIR", "$AGY_ROLE_STATE_DIR"),
     ]
     for var, label in env_overrides:
         val = os.environ.get(var, "").strip()
@@ -139,7 +133,6 @@ _PROTECTED_STATE_ENV_VARS: tuple[str, ...] = (
     "KOLIZ_INTEGRITY_DIR",
     "DD_TEST_INTEGRITY_DIR",
     "CLAUDE_TEAM_EVIDENCE_DIR",
-    "AGY_ROLE_STATE_DIR",
     "TEAM_LOOP_STATE_DIR",
     "DD_TEST_INTEGRITY_BASE",
 )
