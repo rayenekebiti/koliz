@@ -35,20 +35,43 @@ done
 # only when there is no remote. Any added, changed or deleted check-definition
 # file (tracked or untracked) versus that baseline blocks: changing what the
 # checks run needs a human to merge it into the default branch first.
+# Known limit: the baseline is read from local refs, which an agent with shell
+# access can rewrite (git update-ref, git remote set-url). Pair this gate with a
+# guard that denies those commands, or pin the baseline outside the agent's reach.
 base=""
 for ref in origin/HEAD origin/main origin/master HEAD; do
   if git rev-parse -q --verify "$ref^{commit}" >/dev/null 2>&1; then base=$ref; break; fi
 done
 [ -z "$base" ] && block "koliz-gate: no commit yet, so the check definitions cannot be verified. Commit the build/test config, then finish again."
-cfg_specs=(
+# Matched at any depth: nested packages and sub-projects have their own configs.
+cfg_names=(
   package.json package-lock.json pnpm-lock.yaml yarn.lock .npmrc .yarnrc .yarnrc.yml
-  Makefile GNUmakefile makefile
+  Makefile GNUmakefile makefile '*.mk'
   pyproject.toml pytest.ini setup.cfg setup.py tox.ini ruff.toml .ruff.toml .bandit .flake8 mypy.ini
-  ':(glob)requirements*.txt' ':(glob)**/conftest.py'
-  ':(glob).eslintrc*' ':(glob)eslint.config.*' ':(glob)jest.config.*' ':(glob)vitest.config.*'
-  ':(glob)playwright.config.*' ':(glob)tsconfig*.json' ':(glob).koliz/**'
+  'requirements*.txt' conftest.py '.eslintrc*' 'eslint.config.*' 'jest.config.*' 'vitest.config.*'
+  'playwright.config.*' 'tsconfig*.json' .gitignore
 )
-changed_cfg=$( { git diff --name-only "$base" -- "${cfg_specs[@]}"; git ls-files --others --exclude-standard -- "${cfg_specs[@]}"; } 2>/dev/null | sort -u | paste -sd ' ' -)
+cfg_specs=(':(glob).koliz/**')
+for n in "${cfg_names[@]}"; do cfg_specs+=(":(glob)**/$n"); done
+# Installed dependencies carry their own package.json etc.; test runners do not
+# collect from these folders by default (pytest norecursedirs, jest/vitest ignore).
+for d in node_modules .venv venv env .tox __pypackages__ site-packages; do
+  cfg_specs+=(":(exclude,glob)**/$d/**")
+done
+
+# Fail closed: if git cannot answer, the definitions are unverified.
+diffs=$(git diff --name-only "$base" -- "${cfg_specs[@]}" 2>&1) \
+  || block "koliz-gate: could not compare check definitions with $base (git diff failed), so they are unverified. Ask the user."
+# Untracked, including gitignored: an ignored conftest.py still runs.
+untracked=$(git ls-files --others -- "${cfg_specs[@]}" 2>&1) \
+  || block "koliz-gate: could not list untracked files (git ls-files failed). Ask the user."
+# skip-worktree / assume-unchanged make git diff skip a file, so refuse them on configs.
+hidden=$(git ls-files -v -- "${cfg_specs[@]}" 2>/dev/null | awk '$1 ~ /^(S|[a-z])$/ {print $2}')
+[ -n "$hidden" ] && block "koliz-gate: skip-worktree or assume-unchanged is set on check-definition files: $(printf '%s' "$hidden" | paste -sd ' ' -). Clear it (git update-index --no-skip-worktree --no-assume-unchanged <file>) or ask the user."
+# .git/info/exclude is not tracked, so compare it with an empty default.
+exclude_file=$(git rev-parse --git-path info/exclude)
+excl=""; [ -s "$exclude_file" ] && grep -qvE '^\s*(#|$)' "$exclude_file" && excl="info/exclude"
+changed_cfg=$(printf '%s\n%s\n%s\n' "$diffs" "$untracked" "$excl" | sed '/^$/d' | sort -u | paste -sd ' ' -)
 [ -n "$changed_cfg" ] && block "koliz-gate: check definitions differ from the trusted baseline ($base) in: ${changed_cfg}. The gate only runs definitions from $base, and committing does not change that; revert these files, or stop and ask the user to review and merge the change into the default branch."
 
 if [ -f package.json ]; then

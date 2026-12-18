@@ -77,6 +77,10 @@ When the agent tries to finish in a git repository where source files changed, t
    - the Python config (`pyproject.toml`, `setup.cfg`, `setup.py`, `pytest.ini`, `tox.ini`, `requirements*.txt`) and every `conftest.py`;
    - the lint configs (ruff, bandit, flake8, mypy, ESLint) and the test-runner and `tsconfig*.json` configs;
    - everything under `.koliz/`.
+
+   Names are matched at any depth, including `*.mk` and `.gitignore`. Untracked files count even when gitignored; dependency folders (`node_modules`, `.venv`, `venv`, `env`, `.tox`, `__pypackages__`, `site-packages`) are skipped. A non-empty `.git/info/exclude`, the `skip-worktree` or `assume-unchanged` flag on a protected file, or a git error each block. The gate fails closed.
+
+   **Known limit:** the baseline comes from local refs. An agent with shell access could rewrite them with `git update-ref` or `git remote set-url`. Pair the gate with a guard that denies those commands, or pin the baseline outside the agent's reach.
 4. Treats check output as untrusted. The block reason carries only an excerpt, with ANSI and control characters stripped, the last 40 lines, at most 4000 bytes, wrapped in `<<<untrusted check output>>>` markers. The full output goes to a private (0600) `mktemp` log, whose path is in the reason.
 
 It does nothing when no source file changed, outside a git repository, or on the second stop attempt in a row (`stop_hook_active`), so it cannot loop.
