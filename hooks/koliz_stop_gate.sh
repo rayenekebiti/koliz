@@ -144,8 +144,13 @@ run() { # name, candidate script names...
 ## $name NOT RUN: the gate's ${BUDGET}s time budget is used up. Make the checks faster, or ask the user."; return; fi
   # Output goes to a file, not a pipe: a detached grandchild holding a pipe open
   # would keep $(...) waiting past the timeout. -k: SIGKILL 10 s after SIGTERM.
-  timeout -k 10 "$left" bash -c "$c" > "$stepdir/out" 2>&1; rc=$?
-  out=$(cat "$stepdir/out")
+  # A fresh file per step, so a leftover writer cannot reach later steps, and a
+  # bounded read (1 MB, 5 s), so a writer that keeps growing the file cannot stall
+  # the gate or flood the log.
+  stepout=$(mktemp "$stepdir/out.XXXXXX") || { fail="$fail
+## $name NOT RUN: could not create its output file (mktemp)."; return; }
+  timeout -k 10 "$left" bash -c "$c" > "$stepout" 2>&1; rc=$?
+  out=$(timeout 5 head -c 1000000 "$stepout")
   if [ $rc -ne 0 ]; then
     [ -z "$log" ] && log=$(mktemp "${TMPDIR:-/tmp}/koliz-gate.XXXXXX")
     printf '===== %s (%s, exit %s)\n%s\n' "$name" "$c" "$rc" "$out" >> "$log"

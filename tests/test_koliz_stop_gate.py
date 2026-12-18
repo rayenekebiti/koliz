@@ -290,6 +290,22 @@ class PhaseTwoIntegration(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 20)
         self.assertIn("## lint FAILED", reason)
 
+    def test_a_leftover_writer_cannot_stall_the_gate_or_reach_later_steps(self):
+        # Lint leaves a detached process that writes to its output forever; the next
+        # step's output must not contain it, and the gate must still return promptly.
+        endless = "setsid sh -c 'while :; do echo LEFTOVER; done' & exit 1"
+        root = make_repo({"Makefile": makefile(lint=endless, unit="echo unit-own-output; exit 1")})
+        add_change(root)
+        start = time.monotonic()
+        try:
+            reason = gate(root, timeout=60)
+        finally:
+            subprocess.run(["pkill", "-f", "while :; do echo LEFTOVER"], check=False)
+        self.assertLess(time.monotonic() - start, 45)
+        unit_part = reason.split("## unit FAILED", 1)[1].split("<<<end untrusted check output>>>", 1)[0]
+        self.assertIn("unit-own-output", unit_part)
+        self.assertNotIn("LEFTOVER", unit_part)
+
     # Makefile path
     def test_makefile_with_all_targets_passing_allows_stop(self):
         self.assertIsNone(self.gated({"Makefile": makefile()}))
@@ -857,7 +873,7 @@ class FailureOutputIntegration(unittest.TestCase):
 def gate_without_tools(root):
     """Run the hook with a PATH that holds only bash, git, jq and coreutils, so no Python tool resolves."""
     bindir = tempfile.mkdtemp()
-    coreutils = ("timeout", "sed", "grep", "tail", "cat", "printf", "env", "dirname", "uname", "mktemp", "rm")
+    coreutils = ("timeout", "sed", "grep", "head", "tail", "cat", "printf", "env", "dirname", "uname", "mktemp", "rm")
     for tool in ("bash", "git", "jq", *coreutils):
         found = shutil.which(tool)
         if found:
