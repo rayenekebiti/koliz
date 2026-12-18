@@ -757,7 +757,7 @@ class TrustCheckIntegration(unittest.TestCase):
         self.assertIn(self.blocked_msg("Makefile package.json pkg/conftest.py"), reason)
         self.assertNotIn("  ", reason.split("in:")[1].split(". ")[0])
 
-    def test_a_nested_conftest_is_not_a_watched_definition(self):
+    def test_a_nested_conftest_is_a_watched_definition(self):
         # Spec change: nested conftest.py files ARE watched now (pathspec **/conftest.py), so a new one blocks.
         # The name predates that change; the integrity guard forbids renaming it.
         root = make_repo({"Makefile": makefile()})
