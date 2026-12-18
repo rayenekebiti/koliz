@@ -88,6 +88,8 @@ When the agent tries to finish in a git repository where source files changed, t
 
    Git runs with fsmonitor and the untracked cache turned off, after an index `--really-refresh`, so cached state cannot hide an edit. The gate fails closed.
 
+   **Known limit:** the gate does not check the integrity of installed environments. `sitecustomize.py`, `usercustomize.py` and `*.pth` are caught only outside the skipped dependency folders. Inside a `.venv`/`venv` they are normal for installed packages, so checking them there would always block. To cover that case, run the checks in a fresh environment built outside the agent's reach.
+
    **Known limit:** the baseline comes from local refs. An agent with shell access could rewrite them with `git update-ref` or `git remote set-url`. Pair the gate with a guard that denies those commands, or pin the baseline outside the agent's reach.
 4. Treats check output as untrusted. The block reason carries only an excerpt, with ANSI and control characters stripped, the last 40 lines, at most 4000 bytes, wrapped in `<<<untrusted check output>>>` markers. The full output goes to a private (0600) `mktemp` log, whose path is in the reason.
 
