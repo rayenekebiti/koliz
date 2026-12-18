@@ -50,23 +50,36 @@ cfg_names=(
   pyproject.toml pytest.ini setup.cfg setup.py tox.ini ruff.toml .ruff.toml .bandit .flake8 mypy.ini
   'requirements*.txt' conftest.py '.eslintrc*' 'eslint.config.*' 'jest.config.*' 'vitest.config.*'
   'playwright.config.*' 'tsconfig*.json' .gitignore
+  .pytest.ini 'vite.config.*' '.mocharc*' 'babel.config.*' '.babelrc*'
+  sitecustomize.py usercustomize.py '*.pth'
 )
 cfg_specs=(':(glob).koliz/**')
 for n in "${cfg_names[@]}"; do cfg_specs+=(":(glob)**/$n"); done
-# Installed dependencies carry their own package.json etc.; test runners do not
-# collect from these folders by default (pytest norecursedirs, jest/vitest ignore).
-for d in node_modules .venv venv env .tox __pypackages__ site-packages; do
+# Installed dependencies carry their own package.json etc. Only folders the test
+# runners themselves skip by default are excluded (pytest norecursedirs covers
+# node_modules, venv and dot-dirs; jest/vitest skip node_modules), so nothing in
+# them can affect a run.
+for d in node_modules .venv venv .tox; do
   cfg_specs+=(":(exclude,glob)**/$d/**")
 done
 
+# Hardened git: no fsmonitor or untracked cache answering for the worktree, and
+# a full content re-check so a stale index stat cache cannot hide an edit.
+g() { git -c core.fsmonitor=false -c core.untrackedCache=false -c core.checkStat=default -c core.trustctime=true "$@"; }
+g update-index -q --really-refresh >/dev/null 2>&1
+
 # Fail closed: if git cannot answer, the definitions are unverified.
-diffs=$(git diff --name-only "$base" -- "${cfg_specs[@]}" 2>&1) \
+diffs=$(g diff --name-only "$base" -- "${cfg_specs[@]}" 2>&1) \
   || block "koliz-gate: could not compare check definitions with $base (git diff failed), so they are unverified. Ask the user."
 # Untracked, including gitignored: an ignored conftest.py still runs.
-untracked=$(git ls-files --others -- "${cfg_specs[@]}" 2>&1) \
+untracked=$(g ls-files --others -- "${cfg_specs[@]}" 2>&1) \
   || block "koliz-gate: could not list untracked files (git ls-files failed). Ask the user."
+# A nested repository is opaque to git ls-files: configs inside it would be unseen.
+nested=$(g ls-files --others --directory --no-empty-directory 2>/dev/null | while IFS= read -r p; do
+  case $p in */) [ -e "${p}.git" ] && printf '%s ' "$p";; esac; done)
+[ -n "$nested" ] && block "koliz-gate: untracked nested git repositories hide their files from the gate: ${nested% }. Remove them or ask the user."
 # skip-worktree / assume-unchanged make git diff skip a file, so refuse them on configs.
-hidden=$(git ls-files -v -- "${cfg_specs[@]}" 2>/dev/null | awk '$1 ~ /^(S|[a-z])$/ {print $2}')
+hidden=$(g ls-files -v -- "${cfg_specs[@]}" 2>/dev/null | awk '$1 ~ /^(S|[a-z])$/ {print $2}')
 [ -n "$hidden" ] && block "koliz-gate: skip-worktree or assume-unchanged is set on check-definition files: $(printf '%s' "$hidden" | paste -sd ' ' -). Clear it (git update-index --no-skip-worktree --no-assume-unchanged <file>) or ask the user."
 # .git/info/exclude is not tracked, so compare it with an empty default.
 exclude_file=$(git rev-parse --git-path info/exclude)

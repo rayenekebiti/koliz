@@ -78,7 +78,15 @@ When the agent tries to finish in a git repository where source files changed, t
    - the lint configs (ruff, bandit, flake8, mypy, ESLint) and the test-runner and `tsconfig*.json` configs;
    - everything under `.koliz/`.
 
-   Names are matched at any depth, including `*.mk` and `.gitignore`. Untracked files count even when gitignored; dependency folders (`node_modules`, `.venv`, `venv`, `env`, `.tox`, `__pypackages__`, `site-packages`) are skipped. A non-empty `.git/info/exclude`, the `skip-worktree` or `assume-unchanged` flag on a protected file, or a git error each block. The gate fails closed.
+   Names are matched at any depth. Besides the files above, this covers `*.mk`, `.gitignore`, `.pytest.ini`, the vite, mocha and babel configs, `sitecustomize.py`, `usercustomize.py` and `*.pth`. Untracked files count even when gitignored. Only `node_modules`, `.venv`, `venv` and `.tox` are skipped, because the test runners skip them by default.
+
+   Each of these also blocks:
+   - a non-empty `.git/info/exclude`;
+   - an untracked nested git repository;
+   - the `skip-worktree` or `assume-unchanged` flag on a protected file;
+   - a git error.
+
+   Git runs with fsmonitor and the untracked cache turned off, after an index `--really-refresh`, so cached state cannot hide an edit. The gate fails closed.
 
    **Known limit:** the baseline comes from local refs. An agent with shell access could rewrite them with `git update-ref` or `git remote set-url`. Pair the gate with a guard that denies those commands, or pin the baseline outside the agent's reach.
 4. Treats check output as untrusted. The block reason carries only an excerpt, with ANSI and control characters stripped, the last 40 lines, at most 4000 bytes, wrapped in `<<<untrusted check output>>>` markers. The full output goes to a private (0600) `mktemp` log, whose path is in the reason.
