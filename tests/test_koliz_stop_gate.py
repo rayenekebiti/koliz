@@ -166,6 +166,15 @@ class PhaseOneUnit(unittest.TestCase):
             write(root, f"tests/{cat.upper()}/Test_{cat.capitalize()}.py", "")
         self.assertIsNone(gate(root))
 
+    def test_a_category_counts_only_as_a_whole_word(self):
+        # "community" contains "unit" and "nonfunctional" contains "functional";
+        # neither is a unit or functional test.
+        root = make_repo({"Makefile": makefile()})
+        add_change(root, categories=["integration", "system", "security"])
+        write(root, "tests/community/test_feed.py", "")
+        write(root, "tests/test_nonfunctional.py", "")
+        self.assertEqual(missing_categories(gate(root)), {"unit", "functional"})
+
     def test_category_in_file_name_counts_without_a_category_folder(self):
         root = make_repo({"Makefile": makefile()})
         write(root, "src/app.py", "x = 1\n")
@@ -246,6 +255,29 @@ class PhaseTwoIntegration(unittest.TestCase):
         root = make_repo(files)
         add_change(root, categories)
         return gate(root)
+
+    def test_steps_past_the_time_budget_fail_closed(self):
+        # Run a copy of the hook with a 2 s budget: the slow lint step uses it up,
+        # so the remaining steps must block as NOT RUN instead of being skipped.
+        with open(HOOK, encoding="utf-8") as handle:
+            script = handle.read()
+        self.assertRegex(script, r"(?m)^BUDGET=\d+")
+        fast = os.path.join(tempfile.mkdtemp(), "gate.sh")
+        with open(fast, "w", encoding="utf-8") as handle:
+            handle.write(re.sub(r"(?m)^BUDGET=\d+", "BUDGET=2", script))
+        root = make_repo({"Makefile": makefile(lint="sleep 3")})
+        add_change(root)
+        done = subprocess.run(
+            ["bash", fast],
+            input=json.dumps({"cwd": root}).encode("utf-8"),
+            capture_output=True,
+            timeout=60,
+            env=tool_env(),
+        )
+        reason = json.loads(done.stdout)["reason"]
+        self.assertIn("## lint FAILED", reason)
+        for cat in CATEGORIES:
+            self.assertIn(f"## {cat} NOT RUN: the gate's 2s time budget is used up", reason)
 
     # Makefile path
     def test_makefile_with_all_targets_passing_allows_stop(self):
@@ -855,10 +887,16 @@ class AgentSystem(unittest.TestCase):
         self.assertEqual(os.path.basename(HOOK), "koliz_stop_gate.sh")
 
     def test_stop_timeout_covers_the_per_step_budget_of_the_gate(self):
+        # The whole run (all six steps) must finish before Claude Code kills the hook,
+        # and no single step may outlast that shared budget.
         timeout = int(re.search(r"timeout:\s*(\d+)", self.stop).group(1))
         with open(HOOK, encoding="utf-8") as handle:
-            step = int(re.search(r"timeout (\d+) bash -c", handle.read()).group(1))
-        self.assertGreaterEqual(timeout, step)
+            script = handle.read()
+        budget = int(re.search(r"^BUDGET=(\d+)", script, re.M).group(1))
+        step_cap = int(re.search(r'\[ "\$left" -gt (\d+) \] && left=\1', script).group(1))
+        self.assertLess(budget, timeout)
+        self.assertLessEqual(step_cap, budget)
+        self.assertIn('timeout "$left" bash -c', script)
 
     def test_stop_hook_is_a_command_hook_with_a_status_message(self):
         self.assertIn("type: command", self.stop)

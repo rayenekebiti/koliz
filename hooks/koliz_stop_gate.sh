@@ -13,7 +13,13 @@ block() { jq -n --arg r "$1" '{decision:"block",reason:$r}'; exit 0; }
 
 # -uall: list every untracked file, not just "tests/" for a new folder,
 # otherwise new test files never show their category in the path.
-changed=$(git status --porcelain -uall | sed -E 's/^...//; s/.* -> //')
+# -z: raw NUL-separated paths. Without it git quotes names with spaces or
+# non-ASCII characters ("src/my module.py"), and the quote hid the extension.
+# A rename/copy entry is followed by its old path, which is skipped.
+changed=$(git status --porcelain=v1 -z -uall | while IFS= read -r -d '' entry; do
+  printf '%s\n' "${entry:3}"
+  case ${entry:0:2} in R* | C*) IFS= read -r -d '' _ ;; esac
+done)
 [ -z "$changed" ] && exit 0
 testre='(^|/)(tests?|__tests__|spec|e2e)(/|$)|\.(test|spec)\.|(^|/)test_[^/]*\.py$|_test\.(go|py)$'
 src=$(printf '%s\n' "$changed" | grep -E '\.(ts|tsx|js|jsx|mjs|py|go|rs|java|rb|php|c|cc|cpp|cs|kt|swift)$' | grep -vE "$testre")
@@ -23,7 +29,8 @@ tests=$(printf '%s\n' "$changed" | grep -E "$testre")
 # ---- Phase 1: tests must be written for each category
 missing=""
 for k in unit integration system functional security; do
-  printf '%s\n' "$tests" | grep -qiE "$k" || missing="$missing $k"
+  # Whole word only, so "community" is not "unit" and "nonfunctional" is not "functional".
+  printf '%s\n' "$tests" | grep -qiE "(^|[^a-z])$k([^a-z]|$)" || missing="$missing $k"
 done
 [ -n "$missing" ] && block "Code changed but no test file touched for:${missing}. Write those tests (path or name must contain the category, e.g. tests/security/...), then finish again."
 
@@ -106,6 +113,7 @@ fi
 
 fail=""
 log=""
+BUDGET=840 # seconds, counted from hook start ($SECONDS)
 # Check output is untrusted data (a test or dependency can print anything), so the
 # reason carries only a cleaned, capped excerpt inside markers; the full output
 # goes to a private log file.
@@ -118,7 +126,13 @@ run() { # name, candidate script names...
   c=$(cmd "$@")
   if [ -z "$c" ]; then fail="$fail
 ## $name: NO COMMAND FOUND (tried: $*)"; return; fi
-  out=$(timeout 600 bash -c "$c" 2>&1); rc=$?
+  # All six steps share one budget below the 900 s Stop-hook timeout in
+  # agents/koliz.md, so the hook is never killed mid-run (which would let the stop
+  # through). A step with no time left fails closed.
+  left=$((BUDGET - SECONDS)); [ "$left" -gt 600 ] && left=600
+  if [ "$left" -le 0 ]; then fail="$fail
+## $name NOT RUN: the gate's ${BUDGET}s time budget is used up. Make the checks faster, or ask the user."; return; fi
+  out=$(timeout "$left" bash -c "$c" 2>&1); rc=$?
   if [ $rc -ne 0 ]; then
     [ -z "$log" ] && log=$(mktemp "${TMPDIR:-/tmp}/koliz-gate.XXXXXX")
     printf '===== %s (%s, exit %s)\n%s\n' "$name" "$c" "$rc" "$out" >> "$log"
