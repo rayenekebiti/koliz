@@ -30,7 +30,7 @@ Copy the agents and hooks into `~/.claude/`:
 mkdir -p ~/.claude/agents ~/.claude/hooks/team
 cp agents/*.md ~/.claude/agents/
 cp -r hooks/. ~/.claude/hooks/team/
-chmod +x ~/.claude/hooks/team/*.py
+chmod +x ~/.claude/hooks/team/*.py ~/.claude/hooks/team/*.sh
 ```
 
 Configure `~/.claude/settings.json` with `worktree.baseRef = "head"`:
@@ -63,6 +63,37 @@ Nothing is forced. Add only the hooks you want to `~/.claude/settings.json`:
   }
 }
 ```
+
+### Koliz stop gate (koliz agent only)
+
+`hooks/koliz_stop_gate.sh` is registered in the frontmatter of `agents/koliz.md`, so it runs only while the koliz agent runs and needs no `settings.json` entry. The install step above copies it to `~/.claude/hooks/team/`. It needs `bash`, `git` and `jq`, so it does not run on native Windows.
+
+When the agent tries to finish in a git repository where source files changed, the gate:
+
+1. Blocks the stop unless the changed test paths include each of `unit`, `integration`, `system`, `functional` and `security` as a whole word, in the path or file name (for example `tests/security/test_auth.py`; `tests/community/` is not `unit`). Paths with spaces or non-ASCII characters are read raw (`git status -z`).
+2. Runs lint, unit, integration, system, functional and security checks and blocks the stop on any failure, showing the last 40 lines of output. It finds the commands in `package.json` scripts (`lint`, `test:unit`, ..., `security`/`test:security`/`audit`), then in `Makefile` targets, and then for Python projects falls back to `ruff check .`, `pytest -m <category>` and `bandit` (plus `pip-audit -r requirements.txt` when that file exists). A check with no command counts as a failure. All steps share an 840 s budget, under the 900 s hook timeout, and each step is capped at 600 s. A step with no time left fails as `NOT RUN`, so a slow suite can't get the hook killed and let the stop through.
+3. Runs only trusted check definitions. The trusted baseline is the remote default branch (`origin/HEAD`, `origin/main` or `origin/master`), as in `checks_gate.py`; `HEAD` is used only when there is no remote. It blocks while any check-definition file is added, changed or deleted against that baseline, tracked or untracked, so committing a weakened config does not help either. Changing what the checks run needs a human to merge it into the default branch. The protected files are:
+   - the build files and lockfiles (`package.json`, the npm/pnpm/yarn lockfiles and rc files, `Makefile`);
+   - the Python config (`pyproject.toml`, `setup.cfg`, `setup.py`, `pytest.ini`, `tox.ini`, `requirements*.txt`) and every `conftest.py`;
+   - the lint configs (ruff, bandit, flake8, mypy, ESLint) and the test-runner and `tsconfig*.json` configs;
+   - everything under `.koliz/`.
+
+   Names are matched at any depth. Besides the files above, this covers `*.mk`, `.gitignore`, `.pytest.ini`, the vite, mocha and babel configs, `sitecustomize.py`, `usercustomize.py` and `*.pth`. Untracked files count even when gitignored. Only `node_modules`, `.venv`, `venv` and `.tox` are skipped, because the test runners skip them by default.
+
+   Each of these also blocks:
+   - a non-empty `.git/info/exclude`;
+   - an untracked nested git repository;
+   - the `skip-worktree` or `assume-unchanged` flag on a protected file;
+   - a git error.
+
+   Git runs with fsmonitor and the untracked cache turned off, after an index `--really-refresh`, so cached state cannot hide an edit. The gate fails closed.
+
+   **Known limit:** the gate does not check the integrity of installed environments. `sitecustomize.py`, `usercustomize.py` and `*.pth` are caught only outside the skipped dependency folders. Inside a `.venv`/`venv` they are normal for installed packages, so checking them there would always block. To cover that case, run the checks in a fresh environment built outside the agent's reach.
+
+   **Known limit:** the baseline comes from local refs. An agent with shell access could rewrite them with `git update-ref` or `git remote set-url`. Pair the gate with a guard that denies those commands, or pin the baseline outside the agent's reach.
+4. Treats check output as untrusted. The block reason carries only an excerpt, with ANSI and control characters stripped, the last 40 lines, at most 4000 bytes, wrapped in `<<<untrusted check output>>>` markers. The full output goes to a private (0600) `mktemp` log, whose path is in the reason.
+
+It does nothing when no source file changed, outside a git repository, or on the second stop attempt in a row (`stop_hook_active`), so it cannot loop.
 
 ### Windows
 
