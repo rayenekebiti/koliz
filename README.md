@@ -48,7 +48,7 @@ Configure `~/.claude/settings.json` with `worktree.baseRef = "head"`:
 
 ### Hooks (opt in)
 
-Nothing is forced. Add only the hooks you want to `~/.claude/settings.json`:
+Outside the sandbox nothing is forced, so nothing is enforced either: until a hook is registered, the rules it backs, including those in `CLAUDE.md`, are only instructions. The sandbox registers `test_integrity_guard.py` itself, in `sandbox/container-settings.json`. Elsewhere, add the hooks you want to `~/.claude/settings.json`:
 
 ```json
 {

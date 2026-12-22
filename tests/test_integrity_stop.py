@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,10 @@ HOOK = Path(__file__).resolve().parents[1] / "hooks" / "test_integrity_guard.py"
 sys.path.insert(0, str(HOOK.parent))
 
 import test_integrity  # noqa: E402
+
+# The hooks the sandbox registers, as its settings file lists them.
+SANDBOX_HOOKS = json.loads((HOOK.parents[1] / "sandbox/container-settings.json").read_text(encoding="utf-8"))["hooks"]
+IMAGE_HOOKS = "/opt/koliz/hooks/"
 
 TWO_CHECKS = "def test_add():\n    assert 1 + 1 == 2\n\n\ndef test_sub():\n    assert 2 - 1 == 1\n"
 ONE_CHECK = "def test_add():\n    assert 1 + 1 == 2\n"
@@ -124,6 +129,51 @@ class StopHookTest(unittest.TestCase):
         folder.mkdir()
         (folder / "bad.json").write_text("{")
         self.assertIn("override_corrupt", self.rules(self.hook("stop", "s1")))
+
+    def run_registered(self, event_name, **event):
+        """What Claude Code would run for this event, with the image's hook folder mapped to this repository's."""
+        outputs = []
+        for group in SANDBOX_HOOKS[event_name]:
+            if "matcher" in group and not re.fullmatch(group["matcher"], event["tool_name"]):
+                continue
+            for hook in group["hooks"]:
+                command = shlex.split(hook["command"])
+                self.assertEqual(command[0], "python3")
+                self.assertTrue(command[2].startswith(IMAGE_HOOKS))
+                command[0], command[2] = sys.executable, command[2].replace(IMAGE_HOOKS, f"{HOOK.parent}/")
+                payload = {"session_id": "s", "cwd": str(self.repo), "hook_event_name": event_name, **event}
+                done = subprocess.run(command, input=json.dumps(payload), env=self.env, cwd=self.repo,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                outputs.append(json.loads(done.stdout) if done.stdout.strip() else {})
+        self.assertEqual(len(outputs), 1)
+        return outputs[0]
+
+    def decision(self, tool, **tool_input):
+        output = self.run_registered("PreToolUse", tool_name=tool, tool_input=tool_input)
+        return output.get("hookSpecificOutput", {}).get("permissionDecision", "allow")
+
+    def test_sandbox_weakening_a_test_is_denied_and_ordinary_work_is_not(self):
+        path = str(self.repo / "tests/test_app.py")
+        self.assertEqual(self.decision("Write", file_path=path, content=ONE_CHECK), "deny")
+        self.assertEqual(self.decision("Bash", command="rm tests/test_app.py"), "deny")
+        self.assertEqual(self.decision("Write", file_path=str(self.repo / "app.py"), content="x = 1\n"), "allow")
+        self.assertEqual(self.decision("Bash", command="git status"), "allow")
+
+    def test_sandbox_a_weakened_test_that_was_committed_still_blocks_the_stop(self):
+        self.run_registered("SessionStart")
+        self.write("tests/test_app.py", ONE_CHECK)
+        self.commit()
+        output = self.run_registered("Stop")
+        self.assertEqual(self.rules(output), {"deleted_test"})
+
+    def test_sandbox_a_test_run_is_recorded(self):
+        self.run_registered("SessionStart")
+        self.write("app.py", "x = 1\n")
+        self.assertIn("tests_not_rerun", self.run_registered("Stop").get("systemMessage", ""))
+        self.run_registered("PostToolUse", tool_name="Bash", tool_input={"command": "python3 -m unittest"},
+                            tool_response={"stdout": "", "stderr": "Ran 2 tests in 0.001s\n\nOK\n"})
+        self.assertEqual(self.run_registered("Stop"), {})
 
 
 class TestCommandRules(unittest.TestCase):
