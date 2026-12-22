@@ -263,13 +263,24 @@ def handle_posttool(event: dict) -> None:
         return
 
 
+def _sandbox_base(cwd: str) -> str | None:
+    """The commit the sandbox session started from, if this repository has it. Used when our own record is gone."""
+    import subprocess  # only here: this file also runs before every tool call, where start-up time counts
+
+    sha = os.environ.get("KOLIZ_BASE_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+        return None
+    found = subprocess.run(["git", "-C", cwd, "cat-file", "-t", sha], capture_output=True, text=True, check=False)
+    return sha if found.stdout.strip() == "commit" else None  # run.sh passes the empty tree without commits
+
+
 def evaluate_stop(event: dict) -> dict | None:
     """Check the session's whole diff. Returns the hook output to print, or ``None`` for silence."""
     session_id, cwd = event.get("session_id"), _event_cwd(event)
     if not (isinstance(session_id, str) and session_id and cwd):
         return None
     ti = _load_test_integrity()
-    base = ti.resolve_subagent_base("session:" + session_id, cwd)
+    base = ti.resolve_subagent_base("session:" + session_id, cwd) or _sandbox_base(cwd)
     try:
         report = ti.check_diff(cwd, base_sha=base)
     except ti.TestIntegrityError:

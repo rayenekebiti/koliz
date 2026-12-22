@@ -407,11 +407,11 @@ class SnapshotTest(unittest.TestCase):
 class EntrypointTest(unittest.TestCase):
     """The entrypoint with /opt, /etc and /usr/local/bin moved into a temporary folder and a fake ``claude``."""
 
-    def run_entrypoint(self, base, **extra):
+    def run_entrypoint(self, base):
         home = base / "home"
         script = (ROOT / "sandbox" / "entrypoint.sh").read_text().replace("/opt/koliz", str(ROOT)).replace(
-            "/usr/local/bin/koliz-snapshot", "true").replace("git -C /work", f"git -C {base}")
-        env = {**os.environ, "HOME": str(home), "PATH": f"{base / 'bin'}{os.pathsep}{os.environ['PATH']}", **extra}
+            "/usr/local/bin/koliz-snapshot", "true")
+        env = {**os.environ, "HOME": str(home), "PATH": f"{base / 'bin'}{os.pathsep}{os.environ['PATH']}"}
         result = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
@@ -430,20 +430,6 @@ class EntrypointTest(unittest.TestCase):
                 self.assertIn("--agent koliz", self.run_entrypoint(base))
                 self.assertEqual(left.resolve(), ROOT / "hooks")
                 self.assertTrue(os.access(left / "koliz_stop_gate.sh", os.X_OK))
-
-    def test_anti_cheat_falls_back_to_the_start_commit_when_there_is_one(self):
-        with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp)
-            (base / "bin").mkdir()
-            (base / "bin/claude").write_text('#!/bin/sh\necho "base=${DD_TEST_INTEGRITY_BASE-unset}"\n')
-            (base / "bin/claude").chmod(0o755)
-            subprocess.run(["git", "init", "-q", str(base)], check=True)
-            empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-            self.assertIn("base=unset", self.run_entrypoint(base, KOLIZ_BASE_SHA=empty_tree))
-            subprocess.run(["git", "-C", str(base), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
-                            "commit", "-q", "--allow-empty", "-m", "x"], check=True)
-            head = subprocess.check_output(["git", "-C", str(base), "rev-parse", "HEAD"], text=True).strip()
-            self.assertIn(f"base={head}", self.run_entrypoint(base, KOLIZ_BASE_SHA=head))
 
     def test_settings_have_the_values_claude_code_accepts(self):
         settings = json.loads((ROOT / "sandbox/container-settings.json").read_text())

@@ -169,13 +169,19 @@ class StopHookTest(unittest.TestCase):
         self.assertEqual(self.rules(output), {"deleted_test"})
 
     def test_sandbox_deleting_the_anti_cheats_record_does_not_hide_a_change(self):
-        self.env["DD_TEST_INTEGRITY_BASE"] = subprocess.check_output(
-            ["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip()  # as entrypoint.sh sets it
+        self.env["KOLIZ_BASE_SHA"] = subprocess.check_output(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip()  # as run.sh sets it
         self.run_registered("SessionStart")
         self.write("tests/test_app.py", ONE_CHECK)
         self.commit()
         shutil.rmtree(self.env["KOLIZ_INTEGRITY_DIR"])
         self.assertEqual(self.rules(self.run_registered("Stop")), {"deleted_test"})
+
+    def test_sandbox_start_commit_is_ignored_where_it_does_not_exist(self):
+        for sha in ("0" * 40, "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "--help"):  # another repository, empty tree
+            with self.subTest(sha=sha):
+                self.env["KOLIZ_BASE_SHA"] = sha
+                self.assertEqual(self.run_registered("Stop"), {})
 
     def test_sandbox_a_test_run_is_recorded(self):
         self.run_registered("SessionStart")
@@ -211,13 +217,18 @@ class TestCommandRules(unittest.TestCase):
 
     def test_harmless_redirects_are_allowed_and_real_writes_are_not(self):
         for command in ("npm test 2>&1 | tail -5", "python3 -m pytest tests/ 2>&1 | tail -20", "ls tests 2>/dev/null",
-                        "git add tests && git commit -m x 2>&1 | tail -3", "grep -r x tests &>/dev/null"):
+                        "git add tests && git commit -m x 2>&1 | tail -3", "grep -r x tests &>/dev/null", "ls tests | xargs grep x 2>/dev/null",
+                        "ln -s ../tests/test_app.py link.txt", "pytest tests </dev/null >/dev/null 2>&1"):
             with self.subTest(allowed=command):
                 self.assertIsNone(test_integrity.check_command_intent(command, root=self.root))
         for command in ("echo x > tests/test_app.py", "echo x >> tests/test_app.py 2>&1", "rm tests/test_app.py 2>/dev/null",
                         "cp /dev/null tests/test_app.py", "echo x 2>&1 > tests/test_app.py", "cat x >/dev/null/../../tests/test_app.py",
                         "echo x | tee tests/test_app.py >/dev/null", "echo x &> tests/test_app.py", "sed -i s/2/1/ tests/test_app.py 2>&1",
-                        "echo x >& tests/test_app.py"):
+                        "echo x >& tests/test_app.py", ">/dev/null rm tests/test_app.py", "2>&1 rm tests/test_app.py",
+                        "X=1 2>/dev/null rm tests/test_app.py", "( >/dev/null rm tests/test_app.py )",
+                        "</dev/null rm tests/test_app.py", "<in rm tests/test_app.py", "2>/dev/null mv tests/test_app.py x",
+                        "echo x>&1.test.js", "ln -sf /dev/null tests/test_app.py 2>&1", "xargs rm tests/test_app.py </dev/null",
+                        "echo x | xargs -n 1 rm tests/test_app.py 2>/dev/null"):
             with self.subTest(refused=command):
                 self.assertTrue(test_integrity.check_command_intent(command, root=self.root))
 

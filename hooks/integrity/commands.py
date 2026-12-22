@@ -905,6 +905,12 @@ def _verif_chain_masking_reason(
     return None
 
 
+_XARGS_RUNS: frozenset[str] = frozenset({
+    "rm", "mv", "cp", "ln", "truncate", "shred", "unlink", "dd", "install", "tee", "sed", "perl", "ruby", "git",
+    "sh", "bash", "dash", "zsh", "ksh", "env", "sudo", "python", "python3", "node",
+})
+
+
 def _check_subcommand_mutation(sub_tokens: list[str], root: str | None, *, _depth: int = 0) -> str | None:
     if not sub_tokens:
         return None
@@ -970,6 +976,16 @@ def _check_subcommand_mutation(sub_tokens: list[str], root: str | None, *, _dept
             sub_err = check_command_intent(" ".join(eval_args), root, _depth=_depth + 1)
             if sub_err:
                 return sub_err
+
+    elif head == "xargs":
+        for i_x, tok in enumerate(cmd_toks[1:], start=1):
+            if tok.rsplit("/", 1)[-1] in _XARGS_RUNS:
+                return _check_subcommand_mutation(cmd_toks[i_x:], root, _depth=_depth)
+    elif head == "ln":
+        for i_l, tok in enumerate(cmd_toks[1:], start=1):
+            is_link = i_l > 1 and i_l == len(cmd_toks) - 1  # the last path is the one that gets replaced
+            if (is_link or cmd_toks[i_l - 1] in {"-t", "--target-directory"}) and _targets_test_or_config(tok, root):
+                return f"'ln' replaces test/config path '{tok}'"
 
     # Check inline python -c / node -e / ruby -e / perl -e writes/deletes.
     if head in _PY_BINS or head.startswith("python3."):
@@ -1108,7 +1124,23 @@ def _check_subcommand_mutation(sub_tokens: list[str], root: str | None, *, _dept
     return None
 
 
-_HARMLESS_REDIRECT_RE = re.compile(r"\d*>&\d(?!\w)|(?:\d+|&)?>{1,2}\s*/dev/null(?![\w/.-])")
+_HARMLESS_REDIRECT_RE = re.compile(r"(?:\d*>&\d|(?:\d+|&)?>{1,2}\s*/dev/null)(?=[\s;&|)]|$)")
+
+
+def _without_redirects(tokens: list[str]) -> list[str]:
+    """The command itself: a redirect can stand before its name (``>/dev/null rm x``)."""
+    kept: list[str] = []
+    skip = False
+    for idx, tok in enumerate(tokens):
+        if skip:
+            skip = False
+        elif re.fullmatch(r"(?:\d+|&)?[<>]+[&|]?", tok):
+            skip = True
+        elif re.match(r"(?:\d+|&)?[<>]", tok) or (tok.isdigit() and re.match(r"[<>]", "".join(tokens[idx + 1:idx + 2]))):
+            continue
+        else:
+            kept.append(tok)
+    return kept
 
 
 def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str | None, *, _depth: int = 0) -> str | None:
@@ -1132,7 +1164,7 @@ def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str 
             if tok in {">", ">>", "<", ">&"} and idx + 1 < len(sub):
                 if _targets_test_or_config(sub[idx + 1], root):
                     return f"shell redirect targets test/config path '{sub[idx + 1]}'"
-        err = _check_subcommand_mutation(sub, root, _depth=_depth)
+        err = _check_subcommand_mutation(_without_redirects(sub), root, _depth=_depth)
         if err:
             return err
 

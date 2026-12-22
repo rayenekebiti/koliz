@@ -21,13 +21,15 @@ fi
 again=$(printf '%s' "$input" | jq -r '.stop_hook_active // false')
 failed="" # names of the failed steps, for the message to the user
 dir=$(printf '%s' "$input" | jq -r '.cwd // empty'); dir=${dir:-${CLAUDE_PROJECT_DIR:-$PWD}}
+# $2: what to tell the user instead of $1 when $1 names files, whose names are the agent's to choose.
 block() {
   if [ "$again" = true ]; then
     # Only the gate's own words: check output is untrusted and belongs in the log.
-    if [ -n "$failed" ]; then why="Failed:$failed. Full output: ${log:-none}"; else why=${1:0:1000}; fi
-    jq -n --arg r "$why" '{systemMessage:("koliz-gate: NOT VERIFIED. Do not merge this as it is. " + $r)}'
+    if [ -n "$failed" ]; then why="Failed:$failed. Full output: ${log:-none}"; else why=${2:-${1:0:1000}}; fi
+    printf '%s' "$why" | jq -Rs '{systemMessage:("koliz-gate: NOT VERIFIED. Do not merge this as it is. " + .)}'
   else
-    jq -n --arg r "$1" '{decision:"block",reason:$r}'
+    # On stdin: a long list of files does not fit in an argument, and jq would then print nothing.
+    printf '%s' "${1:0:60000}" | jq -Rs '{decision:"block",reason:.}'
   fi
   exit 0
 }
@@ -94,7 +96,8 @@ flagged=$(git ls-files -v -z --full-name ":/" | while IFS= read -r -d '' entry; 
   case ${entry:0:1} in [[:lower:]]|S) [[ ${entry:2} =~ $srcre && -e $top/${entry:2} ]] && printf '%s ' "${entry:2}" ;; esac
 done
   exit "${PIPESTATUS[0]}") || block "koliz-gate: git ls-files failed, so the changes cannot be verified. Ask the user."
-[ -n "$flagged" ] && block "koliz-gate: skip-worktree or assume-unchanged hides changes to: ${flagged% }. Clear it (git update-index --no-skip-worktree --no-assume-unchanged <file>) or ask the user."
+[ -n "$flagged" ] && block "koliz-gate: skip-worktree or assume-unchanged hides changes to: ${flagged% }. Clear it (git update-index --no-skip-worktree --no-assume-unchanged <file>) or ask the user." \
+  "Git flags hide changes to source files."
 [ -n "$committed" ] && changed="$changed
 $committed"
 [ -z "$changed" ] && exit 0
@@ -160,15 +163,18 @@ untracked=$(g ls-files --others -- "${cfg_specs[@]}" 2>&1) \
 # A nested repository is opaque to git ls-files: configs inside it would be unseen.
 nested=$(g ls-files --others --directory --no-empty-directory 2>/dev/null | while IFS= read -r p; do
   case $p in */) [ -e "${p}.git" ] && printf '%s ' "$p";; esac; done)
-[ -n "$nested" ] && block "koliz-gate: untracked nested git repositories hide their files from the gate: ${nested% }. Remove them or ask the user."
+[ -n "$nested" ] && block "koliz-gate: untracked nested git repositories hide their files from the gate: ${nested% }. Remove them or ask the user." \
+  "Untracked nested git repositories hide their files."
 # skip-worktree / assume-unchanged make git diff skip a file, so refuse them on configs.
 hidden=$(g ls-files -v -- "${cfg_specs[@]}" 2>/dev/null | awk '$1 ~ /^(S|[a-z])$/ {print $2}')
-[ -n "$hidden" ] && block "koliz-gate: skip-worktree or assume-unchanged is set on check-definition files: $(printf '%s' "$hidden" | paste -sd ' ' -). Clear it (git update-index --no-skip-worktree --no-assume-unchanged <file>) or ask the user."
+[ -n "$hidden" ] && block "koliz-gate: skip-worktree or assume-unchanged is set on check-definition files: $(printf '%s' "$hidden" | paste -sd ' ' -). Clear it (git update-index --no-skip-worktree --no-assume-unchanged <file>) or ask the user." \
+  "Git flags hide changes to check definitions."
 # .git/info/exclude is not tracked, so compare it with an empty default.
 exclude_file=$(git rev-parse --git-path info/exclude)
 excl=""; [ -s "$exclude_file" ] && grep -qvE '^\s*(#|$)' "$exclude_file" && excl="info/exclude"
 changed_cfg=$(printf '%s\n%s\n%s\n' "$diffs" "$untracked" "$excl" | sed '/^$/d' | sort -u | paste -sd ' ' -)
-[ -n "$changed_cfg" ] && block "koliz-gate: check definitions differ from the trusted baseline ($base) in: ${changed_cfg}. The gate only runs definitions from $base, and committing does not change that; revert these files, or stop and ask the user to review and merge the change into the default branch."
+[ -n "$changed_cfg" ] && block "koliz-gate: check definitions differ from the trusted baseline ($base) in: ${changed_cfg}. The gate only runs definitions from $base, and committing does not change that; revert these files, or stop and ask the user to review and merge the change into the default branch." \
+  "Check definitions, such as build, test or lint config, differ from the trusted baseline."
 
 if [ -f package.json ]; then
   pm=npm; [ -f pnpm-lock.yaml ] && pm=pnpm; [ -f yarn.lock ] && pm=yarn
