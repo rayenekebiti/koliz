@@ -83,6 +83,23 @@ class StopHookTest(unittest.TestCase):
         self.hook("session-start", "s2")
         self.assertEqual(self.hook("stop", "s2"), {})
 
+    def test_with_a_remote_the_change_counts_only_once_pushed(self):
+        remote = tempfile.TemporaryDirectory()
+        self.addCleanup(remote.cleanup)
+        self.git("init", "-q", "--bare", remote.name)
+        self.git("remote", "add", "origin", remote.name)
+        self.git("push", "-q", "origin", "main")
+        self.write("tests/test_app.py", ONE_CHECK)
+        self.commit()
+        self.git("checkout", "-q", "-b", "feature")
+        self.hook("session-start", "s1")
+        output = self.hook("stop", "s1")
+        self.assertEqual(self.rules(output), {"deleted_test"})
+        self.assertIn("pushing", output["reason"])
+        self.git("push", "-q", "origin", "main")
+        self.hook("session-start", "s2")
+        self.assertEqual(self.hook("stop", "s2"), {})
+
     def test_policy_on_main_relaxes_the_stop_check_but_not_the_agents_edit(self):
         self.write(POLICY, json.dumps({"rules": {"deleted_test": "warn"}}))
         self.commit()

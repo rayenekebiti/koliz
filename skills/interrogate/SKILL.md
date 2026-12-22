@@ -24,6 +24,8 @@ Run Phase A steps 3 and 4 and Phase B of the **arena** skill, with four changes.
 
 Verify each finding per arena Phase F by rerunning its command. Keep a finding when the output shows the failure and the failure breaks the intent. Drop the rest. Merge findings that share a root cause.
 
+When every finding is verified, remove the worktrees you created for this review, and no others, with `git worktree remove --force`.
+
 Skip arena Phases C, D, and E. Adversaries find different failures, so the verdict keeps every verified finding, not one adversary's list.
 
 ## Output

@@ -442,5 +442,13 @@ class EntrypointTest(unittest.TestCase):
     def test_image_installs_what_the_stop_gate_needs(self):
         self.assertRegex((ROOT / "sandbox" / "Dockerfile").read_text(), r"\bgit jq\b")
 
+    def test_image_holds_every_folder_the_entrypoint_uses(self):
+        dockerfile = (ROOT / "sandbox" / "Dockerfile").read_text()
+        used = set(re.findall(r"/opt/koliz/(\w+)", (ROOT / "sandbox" / "entrypoint.sh").read_text()))
+        self.assertEqual(used, {"agents", "hooks", "skills", "docs"})
+        for name in used:
+            with self.subTest(folder=name):
+                self.assertRegex(dockerfile, rf"(?m)^COPY .*\b{name} /opt/koliz/{name}$")
+
 if __name__ == "__main__":
     unittest.main()

@@ -292,7 +292,7 @@ def evaluate_stop(event: dict) -> dict | None:
         reason += (
             ". Fix the code instead of weakening the tests. If the change is intentional, stop and ask "
             "the user. Only they can make it: by changing the test themselves, committing that on the default "
-            "branch (merged into this branch too), and starting a new session instead of resuming this one."
+            "branch, pushing it if there is a remote, merging it into this branch, and starting a new session instead of resuming this one."
         )
         return {"decision": "block", "reason": reason}
     if blocking:  # already asked once this turn; do not loop, just keep the user informed
