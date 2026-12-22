@@ -10,13 +10,14 @@ import json
 import re
 import sys
 
+# re.ASCII: a letter such as "é" right before or after a key does not hide it.
 PATTERNS = {
-    "a live Stripe secret key": re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{10,}"),
-    "an AWS access key id": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    "a GitHub token": re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{30,}\b|\bgithub_pat_[0-9A-Za-z_]{40,}"),
-    "a Slack token": re.compile(r"\bxox[abprs]-[0-9A-Za-z-]{20,}"),
-    "an Anthropic or OpenAI API key": re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{32,}"),
-    "a private key": re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY"),
+    "a live Stripe secret key": re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{10,}", re.ASCII),
+    "an AWS access key id": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", re.ASCII),
+    "a GitHub token": re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{30,}\b|\bgithub_pat_[0-9A-Za-z_]{40,}", re.ASCII),
+    "a Slack token": re.compile(r"\bxox[abprs]-[0-9A-Za-z-]{20,}", re.ASCII),
+    "an Anthropic or OpenAI API key": re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{32,}", re.ASCII),
+    "a private key": re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY", re.ASCII),
 }
 
 
@@ -33,7 +34,7 @@ def texts(value):
 
 
 def find_secret(tool_input):
-    blob = "\n".join(texts(tool_input))
+    blob = re.sub(r"\x1b\[[\d;]*m", " ", "\n".join(texts(tool_input)))  # colour codes end in a letter
     for label, pattern in PATTERNS.items():
         if pattern.search(blob):
             return label

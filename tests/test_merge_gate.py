@@ -98,10 +98,61 @@ class MergeGateTest(unittest.TestCase):
         self.git("branch", "-f", "main", new, ok=False)
         self.git("update-ref", "refs/heads/main", new, ok=False)
 
-    def test_deleting_the_branch_does_not_open_it(self):
+    def test_the_branch_cannot_be_deleted_or_replaced_by_a_rename(self):
+        start = self.git("rev-parse", "main")
+        self.commit("app.py", "v2\n", "work")
+        self.git("branch", "-D", "main", ok=False)
+        self.git("branch", "-M", "work", "main", ok=False)
+        self.assertEqual(self.git("rev-parse", "main"), start)
+
+    def test_packing_and_cleaning_up_still_work(self):
+        self.commit("app.py", "v2\n", "work")
+        self.git("pack-refs", "--all")
+        self.git("gc", "-q", "--prune=now")
+        work = self.git("rev-parse", "work")
+        error = self.git("branch", "-M", "work", "main", ok=False)
+        self.assertIn(f"git update-ref refs/heads/work {work}", error)
+        self.git("update-ref", "refs/heads/work", work)
+        self.try_merge(False, "--ff-only")
+
+    def test_an_accepted_commit_that_lacks_accepted_work_is_refused(self):
+        first = self.commit("a.py", "a\n", "work")
+        self.git("checkout", "-q", "main")
+        second = self.commit("b.py", "b\n", "other")
+        self.verdict(first, True, "a")
+        self.verdict(second, True, "b")
+        self.try_merge(True, "--ff-only")
+        self.assertIn("lacks commits", self.git("reset", "--hard", second, ok=False))
+        self.assertEqual(self.git("rev-parse", "main"), first)
+
+    def test_code_from_a_remote_of_any_name_is_free(self):
+        remote = self.root / "remote"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.repo), str(remote)], check=True)
+        self.git("remote", "add", "upstream", str(remote))
+        self.git("config", "branch.main.remote", "upstream")
         new = self.commit("app.py", "v2\n", "work")
-        self.git("branch", "-D", "main")
-        self.git("branch", "main", new, ok=False)
+        self.git("push", "-q", "upstream", "work")
+        subprocess.run(["git", "-C", str(remote), "update-ref", "refs/heads/main", new], check=True)
+        self.git("fetch", "-q", "upstream")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "upstream/main")
+        self.assertEqual(self.git("rev-parse", "main"), new)
+
+    def test_if_koliz_has_moved_only_the_protected_branch_is_closed(self):
+        for name in ("reference-transaction", "pre-push"):
+            hook = self.repo / ".git/hooks" / name
+            hook.write_text(hook.read_text().replace(str(GATE), "/nowhere/merge_gate.py"))
+        self.verdict(self.commit("app.py", "v2\n", "work"), True)
+        self.git("checkout", "-q", "main")
+        self.assertIn("is missing", self.git("merge", "--ff-only", "work", ok=False))
+
+    def test_hooks_shared_with_other_repositories_are_not_touched(self):
+        shared = self.root / "shared"
+        self.git("config", "core.hooksPath", str(shared))
+        done = self.protect()
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("core.hooksPath", done.stderr)
+        self.assertFalse(shared.exists())
 
     def test_tests_changed_after_the_freeze_void_the_verdict(self):
         folder = self.verdict(self.commit("app.py", "v2\n", "work"), True)

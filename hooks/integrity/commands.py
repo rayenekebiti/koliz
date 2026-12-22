@@ -1144,9 +1144,16 @@ _HARMLESS_REDIRECT_RE = re.compile(
     r"(?:\d*>&\d|(?:\d+|&)?>{1,2}\s*/dev/null)"
     r"(?=[\"'`](?:[\s;&|)]|$)|[ \t]*(?:[;&|)<>\n]|\d+[<>]|$))")
 
-# The ">" of "Name <user@host>" at the end of a line, as in a commit trailer. It cannot be a redirect there: a
-# shell rejects ">" without a target on the same line. Followed by anything else, it could be one.
-_ADDRESS_END_RE = re.compile(r"(?<=[ \t])(<[\w.+-]+@[\w.-]+)>(?=\n|\"?\Z)")
+# The ">" of a commit trailer such as "Co-Authored-By: Name <user@host>". At the end of a line it cannot be a redirect:
+# a shell rejects ">" without a target on the same line. A text whose lines are joined and then run could make it one,
+# so a command that can run a text as code gets no exception.
+_TRAILER_RE = re.compile(r"(?m)^([A-Z][A-Za-z-]*-[Bb]y: [^<>\n]*<[\w.+-]+@[\w.-]+)>(?=\n|\"?\Z)")
+_RUNS_TEXT_RE = re.compile(r"(?:^|[\s;&|(`/])(?:\w*sh|eval|source|\.|xargs|env|exec|awk|perl|ruby|node|python[\d.]*)(?:\s+-(?!m\b)|\s*(?:<|\||$)|\s+[\"'$])"
+                            r"|(?:^|[\s;&|(`/])(?:eval|source|xargs)\s", re.M)
+
+
+def _without_trailer_brackets(text: str) -> str:
+    return text if _RUNS_TEXT_RE.search(_TRAILER_RE.sub("", text)) else _TRAILER_RE.sub(r"\1", text)
 
 
 def _without_redirects(tokens: list[str]) -> list[str]:
@@ -1203,7 +1210,7 @@ def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str 
 
     # 3. Regex fallback for shell mutations targeting test/config files.
     # "2>&1", "2>/dev/null" and an address in a commit trailer write to no file, so they are no mutation.
-    if _SHELL_MUTATION_CMD_RE.search(_HARMLESS_REDIRECT_RE.sub(" ", _ADDRESS_END_RE.sub(r"\1", command_text))):
+    if _SHELL_MUTATION_CMD_RE.search(_HARMLESS_REDIRECT_RE.sub(" ", _without_trailer_brackets(command_text))):
         for tok in tokens:
             cleaned = re.sub(r"^(?:\d+|&)?[<>]+", "", tok.strip("\"'")).lstrip("<>")
             if _targets_test_or_config(cleaned, root):

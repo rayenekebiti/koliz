@@ -6,8 +6,11 @@
 
 VAULT is the folder that holds the task folders. A commit may go onto the branch if
 
-- its files are exactly those of a commit that the judge accepted (so a merge that adds nothing is fine),
+- its files are exactly those of a commit that the judge accepted (so a merge that adds nothing is fine), and it
+  builds on what the branch holds now, so that earlier accepted work is not lost,
 - or the remote's copy of the branch already has it, or it only moves the branch back.
+
+The branch cannot be deleted, because renaming another branch to its name deletes it first.
 
 ``KOLIZ_UNJUDGED="why"`` lets one command through, for a change that a person checked in another way.
 """
@@ -54,17 +57,42 @@ def accepted_trees(vault: Path) -> set[str]:
     return trees
 
 
-def refusal(vault: Path, branch: str, remote: str, new: str, old: str | None) -> str | None:
-    """Why ``new`` may not become the tip of ``branch``, or ``None``."""
+def refusal(vault: Path, new: str, old: str | None, upstream: str) -> str | None:
+    """Why ``new`` may not replace ``old`` as the tip of the branch, or ``None``. ``upstream``: the remote's copy."""
+    if not new.strip("0"):
+        return "it cannot be deleted or replaced by renaming another branch"
     if old and is_ancestor(new, old):
         return None
-    if is_ancestor(new, f"refs/remotes/{remote}/{branch}"):
+    if is_ancestor(new, upstream):
         return None
     if not vault.is_dir():
         return f"the vault {vault} is missing, so no verdict can be read"
-    if git("rev-parse", "-q", "--verify", f"{new}^{{tree}}") in accepted_trees(vault):
-        return None
-    return f"the judge has not accepted the files of {new[:12]}"
+    if git("rev-parse", "-q", "--verify", f"{new}^{{tree}}") not in accepted_trees(vault):
+        return f"the judge has not accepted the files of {new[:12]}"
+    if old and not is_ancestor(old, new):
+        return f"{new[:12]} was accepted, but it lacks commits that the branch already has"
+    return None
+
+
+def is_being_packed(ref: str, commit: str) -> bool:
+    """``git pack-refs`` and ``git gc`` delete a branch's own file once the shared file holds the same commit."""
+    folder = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir") or ".")
+    try:
+        return (folder / ref).is_file() and f"{commit} {ref}" in (folder / "packed-refs").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+
+
+def lost_branch(lines: list[str]) -> str:
+    """How to restore the branch that a refused rename has already removed. Notes each removal for that purpose."""
+    note = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir") or ".") / "koliz-removed-branch"
+    for old, new, ref in (f for f in map(str.split, lines) if len(f) == 3 and f[2].startswith("refs/heads/")):
+        if old.strip("0") and not new.strip("0"):
+            note.write_text(f"{ref} {old}", encoding="utf-8")
+    if not note.exists():
+        return ""
+    ref, commit = note.read_text(encoding="utf-8").split()
+    return "" if git("rev-parse", "-q", "--verify", ref) else f" If a rename removed {ref}, restore it: git update-ref {ref} {commit}"
 
 
 def updates(hook: str, lines: list[str], branch: str) -> list[tuple[str, str | None]]:
@@ -78,7 +106,9 @@ def updates(hook: str, lines: list[str], branch: str) -> list[tuple[str, str | N
             new, old = fields[1], git("rev-parse", "-q", "--verify", ref) or ""
         else:
             continue
-        if new.strip("0") and not new.startswith("ref:"):  # zeros delete the branch; making it again is checked
+        if not new.strip("0") and hook == "reference-transaction" and is_being_packed(ref, old):
+            continue
+        if not new.startswith("ref:"):
             found.append((new, old if old.strip("0") else None))
     return found
 
@@ -87,14 +117,18 @@ def cmd_check(args: argparse.Namespace) -> int:
     # Git calls reference-transaction again after the change ("committed", "aborted"), when it is too late.
     if args.hook == "reference-transaction" and args.rest[:1] != ["prepared"]:
         return 0
-    remote = args.rest[0] if args.hook == "pre-push" and args.rest else "origin"
-    for new, old in updates(args.hook, sys.stdin.read().splitlines(), args.branch):
-        why = refusal(args.vault, args.branch, remote, new, old)
+    lines = sys.stdin.read().splitlines()
+    remote = args.rest[0] if args.hook == "pre-push" and args.rest else git("config", f"branch.{args.branch}.remote") or "origin"
+    lost = lost_branch(lines) if args.hook == "reference-transaction" else ""
+    upstream = f"refs/remotes/{remote}/{args.branch}"
+    for new, old in updates(args.hook, lines, args.branch):
+        why = refusal(args.vault, new, old, upstream)
         if why and os.environ.get("KOLIZ_UNJUDGED"):
             print(f"koliz merge gate: NOT JUDGED ({why}). Let through: {os.environ['KOLIZ_UNJUDGED']}", file=sys.stderr)
         elif why:
             print(f"koliz merge gate: {args.branch} stays as it is: {why}. Judge that commit first (judge.py run). If "
-                  f"{args.branch} has moved on, merge it into the candidate and judge the result.", file=sys.stderr)
+                  f"{args.branch} has moved on, merge it into the candidate and judge the result. If a merge left "
+                  f"files staged: git reset --merge.{lost}", file=sys.stderr)
             return 1
     return 0
 
@@ -104,13 +138,19 @@ def cmd_protect(args: argparse.Namespace) -> int:
     if not args.vault.is_dir():
         raise judge.JudgeError(f"{args.vault} is not a directory")
     folder = Path(judge.git(args.project, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
+    common = Path(judge.git(args.project, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    if not folder.resolve().is_relative_to(common.resolve()):
+        raise judge.JudgeError(f"core.hooksPath points to {folder}, outside this repository's own hooks. Nothing was changed")
     taken = [name for name in HOOKS if (folder / name).exists() or (folder / name).is_symlink()]
     if taken:
         raise judge.JudgeError(f"{folder} already has: {', '.join(taken)}. Nothing was changed")
     folder.mkdir(parents=True, exist_ok=True)
     for name in HOOKS:
         command = [sys.executable, "-I", str(Path(__file__).resolve()), "check", str(args.vault), "--branch", args.branch, name]
-        (folder / name).write_text(f'#!/bin/sh\nexec {shlex.join(command)} "$@"\n', encoding="utf-8")
+        # If koliz has moved, stay closed for the protected branch, but do not break work on the others.
+        (folder / name).write_text(
+            f"#!/bin/sh\nif [ ! -f {shlex.quote(command[2])} ]; then\n  grep -q {shlex.quote(f' refs/heads/{args.branch}')} || exit 0\n"
+            f'  echo "koliz merge gate: {command[2]} is missing" >&2\n  exit 1\nfi\nexec {shlex.join(command)} "$@"\n', encoding="utf-8")
         (folder / name).chmod(0o755)
     print(f"{args.branch} in {args.project} now takes only code that the judge accepted.")
     return 0

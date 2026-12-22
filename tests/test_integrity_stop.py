@@ -276,7 +276,11 @@ class TestCommandRules(unittest.TestCase):
         for command in ("cat <a@b.c> tests/test_app.py", "cat <a@b.c>tests/test_app.py", 'cat <a@b.c>"tests/test_app.py"',
                         "cat <a@b.c>\\\ntests/test_app.py", "cat <a@b.c>$PWD/tests/test_app.py", "cat <a@b.c>&tests/test_app.py",
                         f'rm tests/test_app.py; git commit -m "{trailer}"', f"git commit -m '{trailer}\n' && rm tests/test_app.py",
-                        f"cat > tests/test_app.py <<'EOF'\n{trailer}\nEOF", f'echo "{trailer}\n" | tee tests/test_app.py'):
+                        f"cat > tests/test_app.py <<'EOF'\n{trailer}\nEOF", f'echo "{trailer}\n" | tee tests/test_app.py',
+                        "tr '\n' ' ' <<'E' | sh\ncat <f@h>\ntests/test_app.py\nE", "paste -sd' ' <<'E' | bash\ncat <f@h>\ntests/test_app.py\nE",
+                        "a=$(cat <<'E'\ncat <f@h>\nE\n); eval \"$a tests/test_app.py\"",
+                        "tr '\n' ' ' <<'E' | sh\nX-By: <f@h>\ntests/test_app.py\nE", "a=$(cat <<'E'\nX-By: <f@h>\nE\n); eval \"$a tests/test_app.py\"",
+                        "a=$(cat <<'E'\nX-By: <f@h>\nE\n); bash -c \"$a tests/test_app.py\"", "tr '\n' ' ' <<'E' > x; . ./x\nX-By: <f@h>\ntests/test_app.py\nE"):
             with self.subTest(command=command):
                 self.assertIsNotNone(test_integrity.check_command_intent(command))
 

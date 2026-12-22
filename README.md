@@ -2,6 +2,8 @@
 
 Lightweight multi-agent workflow for Claude Code: a `koliz` main agent, 4 optional specialist agents, and a Docker/Squid egress-isolated sandbox.
 
+**Does it help?** In our [benchmark](bench/README.md) it did not make code more correct, and it took 2 to 3 times as long. It kept the agent from rewriting the user's tests, but so did a single sentence in `CLAUDE.md`.
+
 ## Contents
 
 - `agents/` — the `koliz` main agent plus 4 optional specialist agent definitions. The sandbox launches Claude Code with `--agent koliz`; locally, pass the same flag to use it. Claude Code uses the specialists when it chooses to, or when you ask; nothing forces them:
@@ -201,7 +203,9 @@ python3 judge/merge_gate.py protect ~/.local/share/koliz/vault --project /path/t
 
 It installs two git hooks in that checkout (`reference-transaction` and `pre-push`; it refuses to replace existing ones). From then on `main` moves only to a commit whose files are exactly those of an accepted commit, to one that the remote's `main` already has, or back. That covers merges, direct commits, `git branch -f`, `git update-ref` and `git push`. A verdict does not count if the task's tests changed after `freeze`. For a change that you checked in another way, such as a typo in the docs, prefix one command with `KOLIZ_UNJUDGED="why"`.
 
-It guards against mistakes on your own machine. Someone who can edit `.git/hooks`, or who merges on GitHub, gets around it: protect the branch on GitHub too.
+An accepted commit must also contain what `main` already holds, and `main` cannot be deleted or replaced by a rename. `git fetch origin main:main` is refused too: use `git pull --ff-only`.
+
+It guards against mistakes on your own machine. `git push --no-verify`, `git symbolic-ref` and a `core.hooksPath` set later (as husky does) go around it. Someone who can edit `.git/hooks`, or who merges on GitHub, gets around it: protect the branch on GitHub too.
 
 Limits of the hidden tests:
 

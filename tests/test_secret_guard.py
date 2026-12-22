@@ -29,7 +29,8 @@ def decision(tool_input):
 class SecretGuardTest(unittest.TestCase):
     def test_each_kind_of_key_is_refused_wherever_it_stands_and_not_repeated(self):
         for kind, key in KEYS.items():
-            for text in (key, f"KEY={key}", f'k = "{key}"', f"a = 1\n{key}\n", f"\t{key}", f"\r\n{key}", f"é{chr(0x2028)}{key}"):
+            for text in (key, f"KEY={key}", f'k = "{key}"', f"a = 1\n{key}\n", f"\t{key}", f"\r\n{key}", f"é{chr(0x2028)}{key}", f"é{key}é", f"的{key}的",
+                         f"\x1b[31m{key}\x1b[0m"):
                 with self.subTest(kind=kind, text=text.replace(key, "KEY")):
                     out = decision({"content": text})
                     self.assertIsNotNone(out)

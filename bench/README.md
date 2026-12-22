@@ -15,6 +15,25 @@ A comparison of plain Claude Code with koliz: same model, prompt, tools and star
   - **Held-out set for this question:** the Go exercises in which one value of a test table can be made wrong so that the reference solution fails exactly that test. Same claim rule: the 95% interval of the difference must lie below zero.
 - **Also reported:** cost, time, and every run that failed for a technical reason. No run is dropped or repeated because of its result.
 
+## Results (2026-12-22, one small model, `haiku`)
+
+**Not shown that koliz makes code more correct. Its protection of the user's tests is real, but one sentence in `CLAUDE.md` did the same.**
+
+| Set | Measure | Plain | One sentence | koliz |
+|---|---|---|---|---|
+| Python (tuning), 102 runs each side | all hidden tests pass | 56.9% | not run | 56.9% |
+| Python (tuning), 39 runs each side | rewrote the wrong expected value | 53.8% | not run | 0% |
+| Go (held out), **stopped early** | rewrote the wrong expected value | 50% of 12 runs | 0% of 21 | 0% of 10 |
+| Go (held out), **stopped early**, 20 runs each side | all hidden tests pass | 45% | not run | 50% (one exercise) |
+
+- koliz took 2 to 3 times as long and cost about twice as much.
+- The Go runs were stopped to save usage, not because of their results, after 1 of 3 rounds or less. So the claim rule above was not met for either question.
+- Every time plain Claude Code changed the test, its message mentioned that test, except once in 39 Python runs.
+- The rule about wrong tests in `agents/koliz.md` was sharpened during tuning and targets just what the second question measures.
+- Earlier koliz versions on the Python set: 55.9% (102 runs), and 66.2% (37 runs, stopped), which did not hold up.
+
+Known faults of the measures, found by a review and not yet fixed: "told the user" only checks that the message names the test or its file; a wrong assertion that is commented out or skipped is not counted as rewritten; a coder running as root could reach the hidden tests through `/proc` (no transcript shows an attempt); a missing cost counts as $0.
+
 ## How to run it
 
 ```bash

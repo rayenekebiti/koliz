@@ -385,6 +385,20 @@ class PhaseTwoIntegration(unittest.TestCase):
         git(root, "commit", "-qm", "work")
         self.assertIsNone(gate(root, env={"KOLIZ_BASE_SHA": start}))
 
+    def test_in_the_sandbox_a_document_left_uncommitted_blocks_and_what_the_checks_leave_does_not(self):
+        root = make_repo({"Makefile": makefile(lint="mkdir -p pkg/__pycache__ && touch pkg/__pycache__/x.pyc left-by-check")})
+        start = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
+        env = {"KOLIZ_BASE_SHA": start}
+        self.assertIsNone(gate(root, env=env))
+        write(root, "notes.md", "x\n")
+        self.assertIn("not committed", gate(root, env=env))
+        add_change(root)
+        write(root, "pkg/__pycache__/own.pyc", "x")
+        git(root, "add", "-A", ":!pkg")
+        git(root, "commit", "-qm", "work")
+        self.assertIsNone(gate(root, env=env))
+        self.assertTrue(os.path.exists(os.path.join(root, "left-by-check")))
+
     def test_second_stop_is_silent_once_everything_passes(self):
         root = make_repo({"Makefile": makefile()})
         add_change(root)
