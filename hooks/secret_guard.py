@@ -16,12 +16,24 @@ PATTERNS = {
     "a GitHub token": re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{30,}\b|\bgithub_pat_[0-9A-Za-z_]{40,}"),
     "a Slack token": re.compile(r"\bxox[abprs]-[0-9A-Za-z-]{20,}"),
     "an Anthropic or OpenAI API key": re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{32,}"),
-    "a private key": re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY"),
+    "a private key": re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY"),
 }
 
 
+def texts(value):
+    """Every string in the input. Not its JSON form: there a line break is "\\n", which hides a key at a line's start."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.items():
+            yield from texts(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from texts(item)
+
+
 def find_secret(tool_input):
-    blob = json.dumps(tool_input or {})
+    blob = "\n".join(texts(tool_input))
     for label, pattern in PATTERNS.items():
         if pattern.search(blob):
             return label
@@ -33,7 +45,7 @@ def main():
         event = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
     except Exception:
         return 0
-    label = find_secret(event.get("tool_input"))
+    label = find_secret(event.get("tool_input")) if isinstance(event, dict) else None
     if label:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
