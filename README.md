@@ -11,14 +11,11 @@ Lightweight multi-agent workflow for Claude Code: a `koliz` main agent, 4 option
   - `test-writer` — edge cases, error paths, permissions, regression, and E2E tests.
   - `security-reviewer` — read-only security audit of diffs and auth/access flows.
 - `hooks/` — small, stdlib-only, opt-in Claude Code hooks (register them in `~/.claude/settings.json`, see below):
-  - `test_integrity_guard.py` + `integrity/` — **test anti-cheat.** Blocks edits that skip, delete, empty or weaken tests or test config, shell commands that filter or mask test runs, and (at the end of the session) any such change across the whole session's diff. It also catches production code that branches on "am I under test", lowered coverage thresholds, CI test steps allowed to fail, and rewritten snapshots, and it warns when code changed after the last passing test run. Rules are `block` or `warn` per repo in `.koliz/test-integrity.json`; only a human can change that file or grant an override (`tools/test_integrity.py grant-override`, which needs a real terminal).
+  - `test_integrity_guard.py` + `integrity/` — **test anti-cheat.** Blocks edits that skip, delete, empty or weaken tests or test config, shell commands that filter or mask test runs, and (at the end of the session) any such change across the whole session's diff. It also catches production code that branches on "am I under test", lowered coverage thresholds, CI test steps allowed to fail, and rewritten snapshots, and it warns when code changed after the last passing test run. Rules are `block` or `warn` per repo in `.koliz/test-integrity.json`; only a human can change that file or grant an override.
   - `readonly_guard.py` — keeps the read-only agents (`security-reviewer`, `codebase-scout`) from changing files.
   - `secret_guard.py` — blocks tool calls that carry live API keys, tokens or private keys.
   - `format_on_edit.py` — runs the formatter a project already uses after edits.
-- `tools/lint_repo.py` — repository linter.
-- `tools/judge.py` + `tools/judge_runtime/` — judges a finished session with acceptance tests the coder never sees (see below).
-- `tools/test_integrity.py` — CLI for the anti-cheat: `check`, `status`, `grant-override`, `revoke-override`, `inspect-command`.
-- `tests/` — run `python3 -m unittest tests.test_lint_repo`; the other test files were written for a larger project and are being triaged.
+- `tests/` — run `python3 -m unittest tests.test_koliz_stop_gate`; some of the other test files were written for a larger project and are being triaged.
 - `sandbox/` — Docker Compose + Squid egress-allowlisted container runner (`run.sh`, `Dockerfile`, `docker-compose.yml`, `entrypoint.sh`, `snapshot.sh`, `squid.conf`, `allowed-domains.txt`, `container-settings.json`) that clones the repo into an isolated workspace and fetches branches (including `session-uncommitted`) back for review.
 
 ## Quick start
@@ -163,32 +160,3 @@ Run Claude Code (launched with `--agent koliz`) inside a read-only container on 
 Session commits and any uncommitted snapshot (`sandbox/session-uncommitted`) are fetched into `refs/remotes/sandbox/*` for inspection before merging.
 
 The entrypoint links the hooks into the container's `~/.claude/hooks/team/`, so the stop gate and `readonly_guard.py` run there. The gate runs the project's own tests as a hook. Claude Code's Bash sandbox may not cover hooks, so those tests may be able to read the login in `~/.claude`, which Bash commands cannot; the container and its egress allowlist still apply. The image has no `ruff`, `pytest` or `bandit`: for a project that needs them, the gate reports the missing command and blocks the first stop.
-
-### Hidden acceptance tests
-
-`tools/judge.py` runs on the host after a sandbox session. It tests the fetched commit with acceptance tests that were never in the coder's container, repository or network. It needs Docker, `git` and Python 3.10+.
-
-```bash
-python3 tools/judge.py init ~/.local/share/koliz/vault/login      # creates task.json, spec.md and tests/
-# fill them in (below), then lock them:
-python3 tools/judge.py freeze ~/.local/share/koliz/vault/login --project /path/to/repo
-./sandbox/run.sh --project /path/to/repo                          # give the coder spec.md, nothing else
-python3 tools/judge.py run ~/.local/share/koliz/vault/login --project /path/to/repo --candidate sandbox/main
-python3 tools/judge.py scan ~/.local/share/koliz/vault/login --project /path/to/repo --volume <name>_agent-home
-```
-
-- **`task.json`**: `base` is the full commit the coder starts from. `requirements` maps each ID in the spec to `new` or `regression`. `image` runs the candidate and must already hold its dependencies, because nothing is installed and there is no network. `mode` is `cli`, or `http` with `serve` (the start command) and `port`. The image needs `sh`, `cp` and `timeout`, and `python3` in `cli` mode. The candidate can write only to `/app` (512 MB) and `/tmp` (256 MB).
-- **Tests** are `unittest` files under `tests/`. Each method is named for its requirement (`test_R1_rejects_expired_token`), and each `.py` file carries the marker comment that `init` prints. `freeze` lists other files that lack it, because `scan` can't find copies of those. Reach the candidate with `from koliz_target import run, URL`; it can't be imported.
-- **`freeze`** runs the tests on `base`. Every `new` test must fail there and every `regression` test must pass. If the base has no server yet, pass `--no-base-server`. It then stores a hash, and `run` refuses changed tests.
-- **`run`** prints pass or fail per requirement. Only that output is fit to show the coder; the logs in the task folder quote the tests. A task allows three commits, then a person decides. A candidate that crashes or hangs the tests uses an attempt. Judging the same commit again returns the recorded verdict.
-- **`scan`** looks for the marker in every git object, the working files and, with `--volume`, the coder's saved sessions.
-
-Limits:
-
-- Only sandbox sessions are covered. `claude --agent koliz` on the host runs as you and can read the task folder.
-- The task folder must be outside any git repository and closed to other users; the tool checks both.
-- `scan` finds copied files, not a paraphrase. Pasting a log into the coder's chat breaks the guarantee.
-- The candidate sees the inputs the tests send while it is judged. Its container is then deleted.
-- A Git LFS file reaches the candidate as its pointer, because no filters run.
-- Libraries need a small command-line or HTTP wrapper to be tested.
-- Hidden tests can be wrong too. If one demands something the spec doesn't say, drop the test and fix the spec in a new task.

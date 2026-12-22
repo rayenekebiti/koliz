@@ -17,7 +17,6 @@ RUN mkdir -p /home/node /opt/koliz \
 
 COPY --chown=${HOST_UID}:${HOST_GID} agents /opt/koliz/agents
 COPY --chown=${HOST_UID}:${HOST_GID} hooks /opt/koliz/hooks
-COPY --chown=${HOST_UID}:${HOST_GID} tools /opt/koliz/tools
 COPY sandbox/container-settings.json /etc/koliz/settings.json
 COPY sandbox/entrypoint.sh /usr/local/bin/koliz-entrypoint
 COPY sandbox/snapshot.sh /usr/local/bin/koliz-snapshot
