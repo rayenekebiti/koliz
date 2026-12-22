@@ -17,16 +17,20 @@ Exit codes: 0 accepted (or ok), 1 rejected (or marker found), 2 usage or environ
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 RUNTIME = Path(__file__).resolve().parent / "judge_runtime"
 MAX_ATTEMPTS = 3
@@ -35,6 +39,10 @@ KINDS = ("new", "regression")
 REQUIREMENT = re.compile(r"R\d+")
 LIMITS = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256",
           "--memory", "1g", "--cpus", "2", "--log-driver", "json-file", "--log-opt", "max-size=1m"]
+# The candidate's root filesystem is read-only, so it can only fill these, and they count as its memory.
+SCRATCH = ["--read-only", "--tmpfs", "/app:exec,size=512m", "--tmpfs", "/tmp:exec,size=256m"]  # nosec B108
+# Copies the commit from the image into the writable /app, then runs "$@" for at most $0 seconds.
+START = 'cp -a /src/. /app/ && cd /app && exec timeout -s KILL "$0" "$@"'
 
 
 class JudgeError(Exception):
@@ -69,8 +77,9 @@ def check_location(task_dir: Path) -> None:
     """The folder must be private and outside every git repository, or a clone could carry it to the coder."""
     if not task_dir.is_dir():
         raise JudgeError(f"{task_dir} is not a directory")
+    # Look for .git as well: git itself refuses to answer inside another user's repository.
     inside = subprocess.run(["git", "-C", str(task_dir), "rev-parse", "--git-dir"], capture_output=True, check=False)
-    if inside.returncode == 0:
+    if inside.returncode == 0 or any((folder / ".git").exists() for folder in (task_dir, *task_dir.parents)):
         raise JudgeError(f"{task_dir} is inside a git repository; keep acceptance tests outside of any")
     if stat.S_IMODE(task_dir.stat().st_mode) & 0o077:
         raise JudgeError(f"{task_dir} is open to other users; run: chmod 700 {task_dir}")
@@ -112,7 +121,7 @@ def digest(task_dir: Path) -> str:
     for path in sorted((task_dir / "tests").rglob("*")):
         if path.is_symlink():
             raise JudgeError(f"{path} is a symlink; use a real file")
-        if path.is_file() and "__pycache__" not in path.parts:
+        if path.is_file():
             files.append(path)
     total = hashlib.sha256()
     for path in files:
@@ -132,6 +141,23 @@ def check_canary(task_dir: Path, canary: str) -> None:
     for path in tests:
         if canary not in path.read_text(encoding="utf-8"):
             raise JudgeError(f"{path} lacks the marker; add the comment: # {canary}")
+
+
+def unmarked_files(task_dir: Path, canary: str) -> list[str]:
+    """Files under tests/ that ``scan`` could not recognise if they leaked."""
+    return [str(p.relative_to(task_dir)) for p in sorted((task_dir / "tests").rglob("*"))
+            if p.is_file() and canary.encode() not in p.read_bytes()]
+
+
+@contextlib.contextmanager
+def locked(task_dir: Path) -> Iterator[None]:
+    """One command per task at a time, so that parallel runs cannot lose or exceed attempts."""
+    with open(task_dir / ".lock", "w", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise JudgeError("another judge command is using this task") from exc
+        yield
 
 
 def load_attempts(task_dir: Path) -> list[dict]:
@@ -168,56 +194,78 @@ def execute(task: dict, tests_dir: Path, project: Path, commit: str, logs: Path)
         if docker("image", "inspect", image, check=False).returncode != 0:
             docker("pull", image, timeout=600)
     tag = uuid.uuid4().hex[:12]
-    candidate, driver = f"koliz-candidate-{tag}", f"koliz-driver-{tag}"
+    candidate, driver, snapshot = f"koliz-candidate-{tag}", f"koliz-driver-{tag}", f"koliz-snapshot:{tag}"
     if task["mode"] == "cli":
         port, command = CLI_PORT, ["python3", "/koliz/bridge.py"]
     else:
         port, command = task["port"], ["sh", "-c", task["serve"]]
+    limit = task["start_timeout"] + task["test_timeout"]
     try:
-        docker("create", "--name", candidate, "--network", "none", "--init", *LIMITS, "--workdir", "/app",
-               "--entrypoint", command[0],
-               "--mount", f"type=bind,src={RUNTIME / 'bridge.py'},dst=/koliz/bridge.py,readonly",
-               task["image"], *command[1:])
+        # The commit goes into a throwaway image, because files can't be copied into a read-only container.
+        docker("create", "--name", candidate, "--network", "none", "--entrypoint", "true", task["image"])
         copy_commit(project, commit, candidate)
-        docker("start", candidate)
-        user = f"{os.getuid()}:{os.getgid()}"
+        docker("commit", candidate, snapshot, timeout=600)
+        docker("rm", "--force", "--volumes", candidate)
+        docker("run", "--detach", "--name", candidate, "--network", "none", "--init", *LIMITS, *SCRATCH,
+               "--mount", f"type=bind,src={RUNTIME / 'bridge.py'},dst=/koliz/bridge.py,readonly",
+               "--entrypoint", "sh", snapshot, "-c", START, str(limit + 60), *command)
         try:
             ran = docker("run", "--name", driver, "--network", f"container:{candidate}", "--init", "--read-only",
-                         "--tmpfs", "/tmp", *LIMITS, "--user", user,  # nosec B108 - a path inside the container
+                         "--tmpfs", "/tmp", *LIMITS,  # nosec B108 - a path inside the container
+                         "--user", f"{os.getuid()}:{os.getgid()}",
                          "--env", f"KOLIZ_TARGET=http://127.0.0.1:{port}",
+                         "--env", "NO_PROXY=127.0.0.1", "--env", "no_proxy=127.0.0.1",
                          "--env", "PYTHONPATH=/koliz", "--env", "PYTHONDONTWRITEBYTECODE=1",
                          "--mount", f"type=bind,src={RUNTIME},dst=/koliz,readonly",
                          "--mount", f"type=bind,src={tests_dir},dst=/tests,readonly",
                          "--mount", f"type=bind,src={out},dst=/out",
                          "--entrypoint", "python3", task["driver_image"],
                          "/koliz/driver.py", "/tests", "/out/result.json", str(task["start_timeout"]),
-                         timeout=task["start_timeout"] + task["test_timeout"], check=False)
+                         timeout=limit, check=False)
         except subprocess.TimeoutExpired:
             # A candidate that hangs is a failing candidate, not a judge error.
             return {"ready": True, "errors": [], "tests": {}}
+        if ran.returncode == 0:
+            return json.loads(result_file.read_text(encoding="utf-8"))
         # A candidate that exits at once takes the shared network with it, so the tests cannot start.
-        if not result_file.exists() and not is_running(candidate):
+        if not is_running(candidate):
             return {"ready": False, "errors": [], "tests": {}}
-        if ran.returncode != 0 or not result_file.exists():
-            raise JudgeError(f"the test container failed (exit {ran.returncode}); see {logs / 'tests.log'}")
-        return json.loads(result_file.read_text(encoding="utf-8"))
+        if ran.returncode in (125, 126, 127):  # docker could not start the tests
+            raise JudgeError(f"the test container did not start: {ran.stderr.decode(errors='replace').strip()}")
+        # The tests ran on the base commit, so a crash here (such as out of memory) is the candidate's doing.
+        return {"ready": True, "errors": [], "tests": {}}
     finally:
-        for name, log in ((candidate, "candidate.log"), (driver, "tests.log")):
-            shown = docker("logs", name, check=False)
-            (logs / log).write_bytes(shown.stdout + shown.stderr)
-        docker("rm", "--force", "--volumes", driver, candidate, check=False)
+        try:
+            for name, log in ((candidate, "candidate.log"), (driver, "tests.log")):
+                shown = docker("logs", name, check=False)
+                (logs / log).write_bytes(shown.stdout + shown.stderr)
+        except (OSError, JudgeError, subprocess.TimeoutExpired) as exc:
+            print(f"judge: could not save the logs: {exc}", file=sys.stderr)
+        finally:
+            docker("rm", "--force", "--volumes", driver, candidate, check=False)
+            docker("image", "rm", "--force", snapshot, check=False)
 
 
 def copy_commit(project: Path, commit: str, container: str) -> None:
-    """Stream the commit's files into the container. Nothing from it is written to the host."""
-    archive = subprocess.Popen(["git", "-C", str(project), "archive", "--format=tar", "--prefix=app/", commit],
-                               stdout=subprocess.PIPE)
-    try:
-        docker("cp", "-", f"{container}:/", stdin=archive.stdout)
-    finally:
-        assert archive.stdout
-        archive.stdout.close()
-        code = archive.wait()
+    """Stream the commit's exact files into the container. Nothing from it is written to the host."""
+    objects = git(project, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+    object_format = git(project, "rev-parse", "--show-object-format")
+    with tempfile.TemporaryDirectory() as temp:
+        # The candidate's .gitattributes could hide or rewrite files, or run a filter set up on this host. This
+        # empty repository borrows the objects, and its info/attributes override what the commit says.
+        git(project, "init", "-q", "--bare", f"--object-format={object_format}", temp)
+        (Path(temp) / "objects/info/alternates").write_text(objects + "\n", encoding="utf-8")
+        (Path(temp) / "info").mkdir(exist_ok=True)
+        (Path(temp) / "info/attributes").write_text(
+            "* -export-ignore -export-subst -filter -text -ident -working-tree-encoding\n", encoding="utf-8")
+        archive = subprocess.Popen(["git", f"--git-dir={temp}", "archive", "--format=tar", "--prefix=src/", commit],
+                                   stdout=subprocess.PIPE)
+        try:
+            docker("cp", "-", f"{container}:/", stdin=archive.stdout)
+        finally:
+            assert archive.stdout
+            archive.stdout.close()
+            code = archive.wait()
     if code != 0:
         raise JudgeError(f"git archive failed for {commit}")
 
@@ -268,6 +316,9 @@ def cmd_freeze(args: argparse.Namespace) -> int:
         raise JudgeError(f"task.json: base must be the full commit id: {base}")
     report = execute(task, args.task_dir / "tests", args.project, base, args.task_dir / "logs" / "base")
     score(task, report)
+    if not report["ready"] and not args.no_base_server:
+        raise JudgeError("nothing answered on the base commit; check serve and port in task.json, or pass "
+                         "--no-base-server if the base really has no server yet")
     problems = []
     covered = {entry["requirement"] for entry in report["tests"].values()}
     if not report["tests"]:
@@ -288,6 +339,9 @@ def cmd_freeze(args: argparse.Namespace) -> int:
         raise JudgeError("the task changed while it was being checked; run freeze again")
     save_json(args.task_dir / "frozen.json", {"sha256": before})
     print(f"Frozen {len(report['tests'])} tests for {len(covered)} requirements.")
+    unmarked = unmarked_files(args.task_dir, task["canary"])
+    if unmarked:
+        print(f"Without the marker, so scan cannot find a copy of them: {', '.join(unmarked)}")
     return 0
 
 
@@ -376,6 +430,8 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_argument("task_dir", type=lambda p: Path(p).expanduser().resolve())
         if name != "init":
             sub.add_argument("--project", type=lambda p: Path(p).expanduser().resolve(), required=True)
+        if name == "freeze":
+            sub.add_argument("--no-base-server", action="store_true", help="the base commit has no server to start")
         if name == "run":
             sub.add_argument("--candidate", required=True, help="branch or commit, such as sandbox/main")
         if name == "scan":
@@ -383,17 +439,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
-        if args.command != "init":
-            check_location(args.task_dir)
-        return args.handler(args)
+        if args.command == "init":
+            return args.handler(args)
+        check_location(args.task_dir)
+        with locked(args.task_dir):
+            return args.handler(args)
     except JudgeError as exc:
         print(f"judge: {exc}", file=sys.stderr)
     except FileExistsError as exc:
         print(f"judge: already exists: {exc.filename}", file=sys.stderr)
     except subprocess.TimeoutExpired as exc:
         print(f"judge: timed out: docker {exc.cmd[1]}", file=sys.stderr)
+    except Exception as exc:  # exit code 1 means rejected, so a crash must not end with it
+        print(f"judge: internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
     return 2
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(2))  # unwind, so that the containers are removed
     sys.exit(main())

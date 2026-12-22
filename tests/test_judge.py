@@ -98,6 +98,10 @@ class TaskFolderTests(JudgeCase):
         self.assertEqual(code, 2)
         self.assertIn("inside a git repository", err)
 
+    def test_folder_inside_a_repository_git_will_not_read_is_refused(self):
+        (self.task_dir.parent / ".git").mkdir()  # git does not recognise this one, as with another user's repository
+        self.assertIn("inside a git repository", self.judge("freeze", result=report())[2])
+
     def test_folder_open_to_other_users_is_refused(self):
         self.task_dir.chmod(0o750)
         code, _, err = self.judge("freeze", result=report())
@@ -164,6 +168,27 @@ class FreezeTests(JudgeCase):
         self.assertEqual((code, self.executed), (2, 0))
         self.assertIn("lacks the marker", err)
 
+    def test_silent_base_needs_an_explicit_flag(self):
+        self.write_task(requirements={"R1": "new"})
+        silent = report(ready=False, R1_a=False)
+        self.assertIn("nothing answered", self.judge("freeze", result=silent)[2])
+        self.assertEqual(self.judge("freeze", "--no-base-server", result=silent)[0], 0)
+
+    def test_unmarked_data_files_are_listed(self):
+        (self.task_dir / "tests" / "expected.json").write_text("{}")
+        _, out, _ = self.judge("freeze", result=report(R1_a=False, R2_a=True))
+        self.assertIn("tests/expected.json", out)
+        self.assertNotIn("test_x.py", out)
+
+    def test_task_changed_during_the_check_is_not_frozen(self):
+        def change(*_args):
+            self.write_test("test_x.py", "x = 2\n")
+            return report(R1_a=False, R2_a=True)
+
+        with mock.patch.object(judge, "execute", change), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(judge.main(["freeze", str(self.task_dir), "--project", str(self.repo)]), 2)
+        self.assertFalse((self.task_dir / "frozen.json").exists())
+
     def test_abbreviated_base_is_refused(self):
         self.write_task(base=self.base[:10])
         self.assertIn(self.base, self.judge("freeze", result=report())[2])
@@ -197,7 +222,9 @@ class RunTests(JudgeCase):
     def test_candidate_that_never_starts_or_times_out_is_rejected(self):
         for ready in (True, False):
             commit(self.repo, {"app.py": f"print({ready})\n"})
-            code, out, _ = self.run_judge(result=report(ready=ready))
+            # Even tests that "passed" don't count when nothing answered.
+            result = report() if ready else report(ready=False, R1_a=True, R2_a=True)
+            code, out, _ = self.run_judge(result=result)
             self.assertEqual(code, 1)
             self.assertEqual(set(json.loads(out)["requirements"].values()), {"fail"})
 
@@ -237,8 +264,19 @@ class RunTests(JudgeCase):
         (self.task_dir / "frozen.json").unlink()
         self.assertIn("not frozen", self.run_judge(result=report())[2])
 
+    def test_a_second_command_on_the_same_task_is_refused(self):
+        with judge.locked(self.task_dir):
+            code, _, err = self.run_judge(result=report(R1_a=True, R2_a=True))
+        self.assertEqual((code, self.executed), (2, 0))
+        self.assertIn("another judge command", err)
+
+    def test_an_internal_error_is_not_a_rejection(self):
+        code, _, err = self.run_judge(result=RuntimeError("boom"))
+        self.assertEqual(code, 2)
+        self.assertIn("RuntimeError: boom", err)
+
     def test_corrupt_attempts_file_is_refused(self):
-        for text in ("{", "{}"):
+        for text in ("{", "{}", "[{}]"):
             (self.task_dir / "attempts.json").write_text(text)
             self.assertEqual(self.run_judge(result=report())[0], 2)
 

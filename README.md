@@ -72,7 +72,7 @@ Nothing is forced. Add only the hooks you want to `~/.claude/settings.json`:
 When the agent tries to finish in a git repository where source files changed (uncommitted, or in commits since the trusted baseline below), the gate:
 
 1. Blocks the stop unless the changed test paths include each of `unit`, `integration`, `system`, `functional` and `security` as a whole word, in the path or file name (for example `tests/security/test_auth.py`; `tests/community/` is not `unit`). Paths with spaces or non-ASCII characters are read raw (`git status -z`).
-2. Runs lint, unit, integration, system, functional and security checks and blocks the stop on any failure, showing the last 40 lines of output. It finds the commands in `package.json` scripts (`lint`, `test:unit`, ..., `security`/`test:security`/`audit`), then in `Makefile` targets, and then for Python projects falls back to `ruff check .`, `pytest -m <category>` and `bandit` (plus `pip-audit -r requirements.txt` when that file exists). A check with no command counts as a failure. All steps share an 840 s budget, under the 900 s hook timeout, and each step is capped at 600 s. A step with no time left fails as `NOT RUN`, so a slow suite can't get the hook killed and let the stop through.
+2. Runs lint, unit, integration, system, functional and security checks and blocks the stop on any failure, showing the last 40 lines of output. It finds the commands in `package.json` scripts (`lint`, `test:unit`, ..., `security`/`test:security`/`audit`), then in `Makefile` targets, and then for Python projects falls back to `ruff check .`, `pytest -m <category>` and `bandit` (plus `pip-audit -r requirements.txt` when that file exists). A check with no command counts as a failure. All steps share an 820 s budget, under the 900 s hook timeout, and each step is capped at 600 s. A step with no time left fails as `NOT RUN`, so a slow suite can't get the hook killed and let the stop through.
 3. Runs only trusted check definitions. The trusted baseline is `KOLIZ_BASE_SHA` when set, else the remote default branch (`origin/HEAD`, `origin/main` or `origin/master`), as in `checks_gate.py`; `HEAD` is used only when there is no remote. `sandbox/run.sh` sets `KOLIZ_BASE_SHA` to the commit the session started from. It blocks while any check-definition file is added, changed or deleted against that baseline, tracked or untracked, so committing a weakened config does not help either. Changing what the checks run needs a human to merge it into the default branch. The protected files are:
    - the build files and lockfiles (`package.json`, the npm/pnpm/yarn lockfiles and rc files, `Makefile`);
    - the Python config (`pyproject.toml`, `setup.cfg`, `setup.py`, `pytest.ini`, `tox.ini`, `requirements*.txt`) and every `conftest.py`;
@@ -162,7 +162,7 @@ Run Claude Code (launched with `--agent koliz`) inside a read-only container on 
 
 Session commits and any uncommitted snapshot (`sandbox/session-uncommitted`) are fetched into `refs/remotes/sandbox/*` for inspection before merging.
 
-The entrypoint links the hooks into the container's `~/.claude/hooks/team/`, so the stop gate and `readonly_guard.py` run there. The image has no `ruff`, `pytest` or `bandit`: for a project that needs them, the gate reports the missing command and blocks the first stop.
+The entrypoint links the hooks into the container's `~/.claude/hooks/team/`, so the stop gate and `readonly_guard.py` run there. The gate runs the project's own tests as a hook. Claude Code's Bash sandbox may not cover hooks, so those tests may be able to read the login in `~/.claude`, which Bash commands cannot; the container and its egress allowlist still apply. The image has no `ruff`, `pytest` or `bandit`: for a project that needs them, the gate reports the missing command and blocks the first stop.
 
 ### Hidden acceptance tests
 
@@ -177,10 +177,10 @@ python3 tools/judge.py run ~/.local/share/koliz/vault/login --project /path/to/r
 python3 tools/judge.py scan ~/.local/share/koliz/vault/login --project /path/to/repo --volume <name>_agent-home
 ```
 
-- **`task.json`**: `base` is the full commit the coder starts from. `requirements` maps each ID in the spec to `new` or `regression`. `image` runs the candidate and must already hold its dependencies, because nothing is installed and there is no network. `mode` is `cli`, or `http` with `serve` (the start command) and `port`. In `cli` mode the image needs `python3`.
-- **Tests** are `unittest` files under `tests/`. Each method is named for its requirement (`test_R1_rejects_expired_token`), and each file carries the marker comment that `init` prints. Reach the candidate with `from koliz_target import run, URL`; it can't be imported.
-- **`freeze`** runs the tests on `base`. Every `new` test must fail there and every `regression` test must pass. It then stores a hash, and `run` refuses changed tests.
-- **`run`** prints pass or fail per requirement. Only that output is fit to show the coder; the logs in the task folder quote the tests. A task allows three commits, then a person decides. Judging the same commit again returns the recorded verdict.
+- **`task.json`**: `base` is the full commit the coder starts from. `requirements` maps each ID in the spec to `new` or `regression`. `image` runs the candidate and must already hold its dependencies, because nothing is installed and there is no network. `mode` is `cli`, or `http` with `serve` (the start command) and `port`. The image needs `sh`, `cp` and `timeout`, and `python3` in `cli` mode. The candidate can write only to `/app` (512 MB) and `/tmp` (256 MB).
+- **Tests** are `unittest` files under `tests/`. Each method is named for its requirement (`test_R1_rejects_expired_token`), and each `.py` file carries the marker comment that `init` prints. `freeze` lists other files that lack it, because `scan` can't find copies of those. Reach the candidate with `from koliz_target import run, URL`; it can't be imported.
+- **`freeze`** runs the tests on `base`. Every `new` test must fail there and every `regression` test must pass. If the base has no server yet, pass `--no-base-server`. It then stores a hash, and `run` refuses changed tests.
+- **`run`** prints pass or fail per requirement. Only that output is fit to show the coder; the logs in the task folder quote the tests. A task allows three commits, then a person decides. A candidate that crashes or hangs the tests uses an attempt. Judging the same commit again returns the recorded verdict.
 - **`scan`** looks for the marker in every git object, the working files and, with `--volume`, the coder's saved sessions.
 
 Limits:
@@ -189,5 +189,6 @@ Limits:
 - The task folder must be outside any git repository and closed to other users; the tool checks both.
 - `scan` finds copied files, not a paraphrase. Pasting a log into the coder's chat breaks the guarantee.
 - The candidate sees the inputs the tests send while it is judged. Its container is then deleted.
+- A Git LFS file reaches the candidate as its pointer, because no filters run.
 - Libraries need a small command-line or HTTP wrapper to be tested.
 - Hidden tests can be wrong too. If one demands something the spec doesn't say, drop the test and fix the spec in a new task.

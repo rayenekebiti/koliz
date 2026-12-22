@@ -4,12 +4,15 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 for folder in (ROOT, ROOT / "tools"):
@@ -77,6 +80,28 @@ class Demo(unittest.TestCase):
 """
 
 
+# Prints its own limits; a program under test sees them as the candidate does.
+LIMITS_PROBE = """import os
+read = lambda path: open(path).read().strip()
+for path in ("/probe", "/koliz/probe"):
+    try:
+        open(path, "w")
+        print("WROTE", path, file=sys.stderr)
+    except OSError:
+        pass
+status = read("/proc/self/status")
+print("CAPS", status.split("CapEff:")[1].split()[0], "NNP", status.split("NoNewPrivs:")[1].split()[0], file=sys.stderr)
+print("APP", os.statvfs("/app").f_frsize * os.statvfs("/app").f_blocks >> 20, file=sys.stderr)
+"""
+
+
+def leftovers(tag):
+    """Containers and images of the run with this tag."""
+    names = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True, check=True)
+    images = subprocess.run(["docker", "images", "-q", f"koliz-snapshot:{tag}"], capture_output=True, text=True, check=True)
+    return "".join(n for n in names.stdout.splitlines() if n.endswith(tag)) + images.stdout
+
+
 @unittest.skipUnless(HAVE_DOCKER, "needs a running Docker daemon")
 class JudgeEndToEnd(unittest.TestCase):
     def setUp(self):
@@ -115,10 +140,9 @@ class JudgeEndToEnd(unittest.TestCase):
 
     def test_correct_candidate_is_accepted_and_leaves_no_container_or_marker(self):
         self.make_task(BASE_APP, CLI_TESTS)
-        self.assertTrue(self.verdict(GOOD_APP)["accepted"])
-        left = subprocess.run(["docker", "ps", "-aq", "--filter", "name=koliz-candidate-", "--filter",
-                               "name=koliz-driver-"], capture_output=True, text=True, check=True).stdout
-        self.assertEqual(left, "")
+        with mock.patch.object(judge.uuid, "uuid4", return_value=mock.Mock(hex=f"{os.getpid():012d}")):
+            self.assertTrue(self.verdict(GOOD_APP)["accepted"])
+        self.assertEqual(leftovers(f"{os.getpid():012d}"), "")
         self.assertEqual(self.judge("scan")[0], 0)
 
     def test_wrong_candidate_fails_only_its_requirement(self):
@@ -132,8 +156,57 @@ class JudgeEndToEnd(unittest.TestCase):
                                   'self.assertEqual(r.stdout, "demo 1\\n")')
         self.assertIn("print(r.stderr)", tests)
         self.make_task(BASE_APP, tests)
-        self.assertTrue(self.verdict(GOOD_APP + HUNTER)["accepted"])
-        self.assertIn("HUNT [] False ['lo']", self.log("tests.log"))
+        self.assertTrue(self.verdict(GOOD_APP + HUNTER + LIMITS_PROBE)["accepted"])
+        log = self.log("tests.log")
+        self.assertIn("HUNT [] False ['lo']", log)
+        self.assertNotIn("WROTE", log)
+        self.assertIn("CAPS 0000000000000000 NNP 1", log)
+        self.assertIn("APP 512\n", log)
+
+    def test_attributes_cannot_hide_or_rewrite_files(self):
+        self.make_task(BASE_APP, CLI_TESTS)
+        (self.repo / ".gitattributes").write_text("extra.py export-ignore\napp.py export-subst\n")
+        (self.repo / "extra.py").write_text("print('extra')\n")
+        # Without extra.py the app looks right, so hiding that file from the judge would win a pass.
+        app = "try:\n    import extra\nexcept ImportError:\n    pass\n" + GOOD_APP
+        self.assertFalse(self.verdict(app)["accepted"])
+
+    def test_flooding_the_tests_uses_an_attempt(self):
+        flood = HTTP_APP.format(body='b"old"').replace("self.send_response(200)", (
+            "self.send_response(200); self.end_headers()\n"
+            "        while True: self.wfile.write(b'x' * 1000000)\n        self.send_response(200)"))
+        self.make_task(HTTP_APP.format(body='b"old"'), HTTP_TESTS, mode="http", serve="python3 app.py", port=8000,
+                       requirements={"R1": "new"})
+        self.assertEqual(self.verdict(flood)["requirements"], {"R1": "fail"})
+
+    def test_filling_the_disk_stops_at_the_limit(self):
+        self.make_task(BASE_APP, CLI_TESTS)
+        filler = ("try:\n    with open('/app/big', 'wb') as f:\n        while True: f.write(bytes(1 << 20))\n"
+                  "except OSError:\n    pass\nimport os; os.remove('/app/big')\n")
+        self.assertTrue(self.verdict(filler + GOOD_APP)["accepted"])
+
+    def test_terminated_judge_removes_its_containers(self):
+        self.make_task(BASE_APP, CLI_TESTS)
+        commit(self.repo, {"app.py": "import time\ntime.sleep(600)\n"})
+        before = set(self.containers())
+        process = subprocess.Popen([sys.executable, str(ROOT / "tools/judge.py"), "run", str(self.task_dir), "--project",
+                                    str(self.repo), "--candidate", "main"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 30
+        mine: set[str] = set()
+        while not mine and time.monotonic() < deadline:
+            mine = {n for n in set(self.containers()) - before if n.startswith("koliz-driver-")}
+            time.sleep(0.2)
+        self.assertTrue(mine, "the test container never started")
+        process.terminate()
+        process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 2)
+        for name in mine:
+            self.assertEqual(leftovers(name.removeprefix("koliz-driver-")), "")
+        self.assertFalse((self.task_dir / "attempts.json").exists())
+
+    def containers(self):
+        return subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True,
+                              check=True).stdout.split()
 
     def test_early_exit_and_printed_verdicts_do_not_pass(self):
         self.make_task(BASE_APP, CLI_TESTS)
