@@ -291,7 +291,8 @@ def evaluate_stop(event: dict) -> dict | None:
         reason = _format_findings(blocking)
         reason += (
             ". Fix the code instead of weakening the tests. If the change is intentional, stop and ask "
-            "the user to approve it with `python3 tools/test_integrity.py grant-override`."
+            "the user. Only they can allow it: by relaxing the rule in .koliz/test-integrity.json, committing "
+            "that, and starting a new session."
         )
         return {"decision": "block", "reason": reason}
     if blocking:  # already asked once this turn; do not loop, just keep the user informed

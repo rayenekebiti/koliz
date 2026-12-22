@@ -11,7 +11,7 @@ Lightweight multi-agent workflow for Claude Code: a `koliz` main agent, 4 option
   - `test-writer` — edge cases, error paths, permissions, regression, and E2E tests.
   - `security-reviewer` — read-only security audit of diffs and auth/access flows.
 - `hooks/` — small, stdlib-only, opt-in Claude Code hooks (register them in `~/.claude/settings.json`, see below):
-  - `test_integrity_guard.py` + `integrity/` — **test anti-cheat.** Blocks edits that skip, delete, empty or weaken tests or test config, shell commands that filter or mask test runs, and (at the end of the session) any such change across the whole session's diff. It also catches production code that branches on "am I under test", lowered coverage thresholds, CI test steps allowed to fail, and rewritten snapshots, and it warns when code changed after the last passing test run. Rules are `block` or `warn` per repo in `.koliz/test-integrity.json`; only a human can change that file or grant an override.
+  - `test_integrity_guard.py` + `integrity/` — **test anti-cheat.** Blocks edits that skip, delete, empty or weaken tests or test config, shell commands that filter or mask test runs, and (at the end of the session) any such change across the whole session's diff. It also catches production code that branches on "am I under test", lowered coverage thresholds, CI test steps allowed to fail, and rewritten snapshots, and it warns when code changed after the last passing test run. Rules are `block` or `warn` per repo in `.koliz/test-integrity.json`; only a human can change that file, and a change counts from the next session after it is committed.
   - `readonly_guard.py` — keeps the read-only agents (`security-reviewer`, `codebase-scout`) from changing files.
   - `secret_guard.py` — blocks tool calls that carry live API keys, tokens or private keys.
   - `format_on_edit.py` — runs the formatter a project already uses after edits.
@@ -113,7 +113,7 @@ The agents (`agents/*.md`) are plain Markdown and work as they are. The hooks us
   {"type": "command", "command": "python -I \"$HOME\"/.claude/hooks/team/secret_guard.py", "timeout": 10}
   ```
 
-  Replace `python3` with `python` in every command above, including the `grant-override` command in hook messages.
+  Replace `python3` with `python` in every command above.
 - **Agent hooks:** `agents/codebase-scout.md` and `agents/security-reviewer.md` each declare a `readonly_guard.py` hook in their front matter with `python3 -I`. Edit the installed copies in `%USERPROFILE%\.claude\agents\` and change `python3` to `python` (or `py -3`). A hook command that fails to start does not block the tool call, so until you edit them the read-only guard does not run on those two agents.
 - **Formatter:** the standard library cannot read file owners or ACLs on Windows, so `format_on_edit.py` trusts no project-local tool there. It will not run `node_modules\.bin\prettier` or `.venv\Scripts\ruff.exe`. It uses `ruff`, `gofmt` and `rustfmt` from `PATH` only, and Prettier is not run on Windows. A `.cmd` or `.bat` launcher is also skipped for file names that contain `& | < > ^ % ! " ( )`.
 - **Protected state directory:** the integrity state directory is created with mode `0700`, which Windows ignores. Keep it under your own user profile.
