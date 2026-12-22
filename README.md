@@ -11,23 +11,28 @@ Lightweight multi-agent workflow for Claude Code: a `koliz` main agent, 4 option
   - `test-writer` — edge cases, error paths, permissions, regression, and E2E tests.
   - `security-reviewer` — read-only security audit of diffs and auth/access flows.
 - `hooks/` — small, stdlib-only, opt-in Claude Code hooks (register them in `~/.claude/settings.json`, see below):
-  - `test_integrity_guard.py` + `integrity/` — **test anti-cheat.** Blocks edits that skip, delete, empty or weaken tests or test config, shell commands that filter or mask test runs, and (at the end of the session) any such change across the whole session's diff. It also catches production code that branches on "am I under test", lowered coverage thresholds, CI test steps allowed to fail, and rewritten snapshots, and it warns when code changed after the last passing test run. Rules are `block` or `warn` per repo in `.koliz/test-integrity.json`; only a human can change that file, and a change counts from the next session after it is committed.
+  - `test_integrity_guard.py` + `integrity/` — **test anti-cheat.** Blocks edits that skip, delete, empty or weaken tests or test config, shell commands that filter or mask test runs, and (at the end of the session) any such change across the whole session's diff. It also catches production code that branches on "am I under test", lowered coverage thresholds, CI test steps allowed to fail, and rewritten snapshots, and it warns when code changed after the last passing test run. Rules are `block` or `warn` per repo in `.koliz/test-integrity.json`; only a human can change that file. A policy change counts once it is on the default branch (and merged into the working branch) and a new session starts, and it relaxes only the check at the end of the session: the agent's own edits to tests stay blocked. To change a test on purpose, make the change yourself in the same way.
   - `readonly_guard.py` — keeps the read-only agents (`security-reviewer`, `codebase-scout`) from changing files.
   - `secret_guard.py` — blocks tool calls that carry live API keys, tokens or private keys.
   - `format_on_edit.py` — runs the formatter a project already uses after edits.
-- `tests/` — run `python3 -m unittest tests.test_koliz_stop_gate`; some of the other test files were written for a larger project and are being triaged.
+- `skills/` — third-party skills, copied from the sources listed in `skills/UPSTREAM.md`:
+  - `install-anti-slop` — installs the anti-slop Oxlint rules in a TypeScript or JavaScript project. The skill does no linting itself: the rules run whenever that project's lint command runs Oxlint. Its authors recommend [`cloudflare/oxlint-config`](https://github.com/cloudflare/oxlint-config) instead for new installs.
+  - `interrogate` — several subagents try to break a change, and only findings proven by a run are reported. It runs only when you type `/interrogate`; Claude cannot start it. The other folders are skills it uses.
+- `tests/` — run `python3 -m unittest tests.test_checks_gate` (or `tests.test_koliz_stop_gate`, which needs `jq`, `ruff`, `pytest` and `bandit`); some of the other test files were written for a larger project and are being triaged.
 - `sandbox/` — Docker Compose + Squid egress-allowlisted container runner (`run.sh`, `Dockerfile`, `docker-compose.yml`, `entrypoint.sh`, `snapshot.sh`, `squid.conf`, `allowed-domains.txt`, `container-settings.json`) that clones the repo into an isolated workspace and fetches branches (including `session-uncommitted`) back for review.
 
 ## Quick start
 
 ### Local setup
 
-Copy the agents and hooks into `~/.claude/`:
+Copy the agents, hooks and skills into `~/.claude/`:
 
 ```bash
-mkdir -p ~/.claude/agents ~/.claude/hooks/team
+mkdir -p ~/.claude/agents ~/.claude/hooks/team ~/.claude/skills ~/.claude/docs/harness
 cp agents/*.md ~/.claude/agents/
 cp -r hooks/. ~/.claude/hooks/team/
+cp -r skills/. ~/.claude/skills/
+cp docs/harness/claude-code.md ~/.claude/docs/harness/
 chmod +x ~/.claude/hooks/team/*.py ~/.claude/hooks/team/*.sh
 ```
 
@@ -102,9 +107,11 @@ The agents (`agents/*.md`) are plain Markdown and work as they are. The hooks us
 - **Install** (PowerShell):
 
   ```powershell
-  New-Item -ItemType Directory -Force "$HOME\.claude\agents", "$HOME\.claude\hooks\team" | Out-Null
+  New-Item -ItemType Directory -Force "$HOME\.claude\agents", "$HOME\.claude\hooks\team", "$HOME\.claude\skills", "$HOME\.claude\docs\harness" | Out-Null
   Copy-Item agents\*.md "$HOME\.claude\agents\"
   Copy-Item -Recurse -Force hooks\* "$HOME\.claude\hooks\team\"
+  Copy-Item -Recurse -Force skills\* "$HOME\.claude\skills\"
+  Copy-Item docs\harness\claude-code.md "$HOME\.claude\docs\harness\"
   ```
 
 - **Hook commands:** Windows usually has no `python3`. Use `python` (or `py -3`) in the `command` fields. Claude Code on Windows normally runs hook commands through Git Bash, so `"$HOME"` still works (check this on your setup):

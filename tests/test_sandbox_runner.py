@@ -429,6 +429,16 @@ class EntrypointTest(unittest.TestCase):
                 self.assertEqual(left.resolve(), ROOT / "hooks")
                 self.assertTrue(os.access(left / "koliz_stop_gate.sh", os.X_OK))
 
+    def test_skills_are_installed_where_their_links_resolve(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            (base / "bin").mkdir()
+            (base / "bin/claude").symlink_to("/bin/true")
+            self.run_entrypoint(base)
+            skill = base / "home/.claude/skills/interrogate/SKILL.md"
+            self.assertIn("(../../docs/harness/claude-code.md)", skill.read_text())
+            self.assertTrue((skill.parent / "../../docs/harness/claude-code.md").is_file())
+
     def test_image_installs_what_the_stop_gate_needs(self):
         self.assertRegex((ROOT / "sandbox" / "Dockerfile").read_text(), r"\bgit jq\b")
 
