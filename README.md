@@ -18,7 +18,7 @@ Lightweight multi-agent workflow for Claude Code: a `koliz` main agent, 4 option
 - `skills/` — third-party skills, copied from the sources listed in `skills/UPSTREAM.md`:
   - `install-anti-slop` — installs the anti-slop Oxlint rules in a TypeScript or JavaScript project. Claude can start it when you ask for something that matches, or you can type `/install-anti-slop`. The skill does no linting itself: the rules run whenever that project's lint command runs Oxlint. Expect the koliz stop gate to block once after an install, because it adds `.ts` files and changes `package.json`: review and merge the install yourself. Its authors recommend [`cloudflare/oxlint-config`](https://github.com/cloudflare/oxlint-config) instead for new installs.
   - `interrogate` — several subagents try to break a change, and only findings proven by a run are reported. It runs when you type `/interrogate`; Claude is not offered it. The other folders are skills it uses, and each is also a command, such as `/arena`.
-- `judge/` — judges a finished session with acceptance tests the coder never sees ([below](#hidden-acceptance-tests)).
+- `judge/` — judges a finished session with acceptance tests the coder never sees ([below](#hidden-acceptance-tests)). `merge_gate.py` lets only accepted code onto a branch.
 - `tests/` — run `python3 -m unittest tests.test_checks_gate` (or `tests.test_koliz_stop_gate`, which needs `jq`, `ruff`, `pytest` and `bandit`); some of the other test files were written for a larger project and are being triaged.
 - `sandbox/` — Docker Compose + Squid egress-allowlisted container runner (`run.sh`, `Dockerfile`, `docker-compose.yml`, `entrypoint.sh`, `snapshot.sh`, `squid.conf`, `allowed-domains.txt`, `container-settings.json`) that clones the repo into an isolated workspace and fetches branches (including `session-uncommitted`) back for review.
 
@@ -190,7 +190,19 @@ python3 judge/judge.py scan ~/.local/share/koliz/vault/login --project /path/to/
 - **`run`** prints pass or fail per requirement. Only that output is fit to show the coder; the logs in the task folder quote the tests. A task allows three commits, then a person decides. A candidate that crashes or hangs the tests uses an attempt. Judging the same commit again returns the recorded verdict.
 - **`scan`** looks for the marker in every git object, the working files and, with `--volume`, the coder's saved sessions.
 
-Limits:
+### Merge gate
+
+The judge's verdict only helps if it is needed. This makes the protected branch refuse everything else:
+
+```bash
+python3 judge/merge_gate.py protect ~/.local/share/koliz/vault --project /path/to/repo --branch main
+```
+
+It installs two git hooks in that checkout (`reference-transaction` and `pre-push`; it refuses to replace existing ones). From then on `main` moves only to a commit whose files are exactly those of an accepted commit, to one that the remote's `main` already has, or back. That covers merges, direct commits, `git branch -f`, `git update-ref` and `git push`. A verdict does not count if the task's tests changed after `freeze`. For a change that you checked in another way, such as a typo in the docs, prefix one command with `KOLIZ_UNJUDGED="why"`.
+
+It guards against mistakes on your own machine. Someone who can edit `.git/hooks`, or who merges on GitHub, gets around it: protect the branch on GitHub too.
+
+Limits of the hidden tests:
 
 - Only sandbox sessions are covered. `claude --agent koliz` on the host runs as you and can read the task folder.
 - The task folder must be outside any git repository and closed to other users; the tool checks both.
