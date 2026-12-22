@@ -3,8 +3,12 @@ set -eu
 
 # Install into a dedicated container volume, never the operator's real ~/.claude.
 CLAUDE_DIR="$HOME/.claude"
-mkdir -p "$CLAUDE_DIR/agents" "$CLAUDE_DIR/hooks/team"
+mkdir -p "$CLAUDE_DIR/agents" "$CLAUDE_DIR/hooks"
 cp /opt/koliz/agents/*.md "$CLAUDE_DIR/agents/"
+# The agents' hooks run from hooks/team. Link it to the image's copy, which is on the read-only root
+# filesystem, and replace whatever an earlier session left there (the home volume persists).
+rm -rf "$CLAUDE_DIR/hooks/team"
+ln -s /opt/koliz/hooks "$CLAUDE_DIR/hooks/team"
 
 # Keep running after Ctrl-C/TERM reach Claude, so uncommitted work is still saved as a branch.
 trap : INT TERM

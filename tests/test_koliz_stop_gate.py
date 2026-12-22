@@ -30,7 +30,7 @@ def tearDownModule():
 
 def tool_env():
     """The environment for the hook, with the user-local tool directories on PATH."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "CLAUDE_PROJECT_DIR"}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("CLAUDE_PROJECT_DIR", "KOLIZ_BASE_SHA")}
     env["PATH"] = os.pathsep.join([d for d in TOOL_DIRS if os.path.isdir(d)] + [env.get("PATH", "")])
     env["TMPDIR"] = LOG_DIR  # the gate's full-output log files land here and are removed after the module
     return env
@@ -61,7 +61,7 @@ def make_repo(files=None):
     return root
 
 
-def run_gate(root, event=None, **kwargs):
+def run_gate(root, event=None, env=None, **kwargs):
     """Run the hook; return (returncode, stdout). Stdout is empty or one JSON document."""
     payload = {"cwd": root} if event is None else event
     done = subprocess.run(
@@ -69,7 +69,7 @@ def run_gate(root, event=None, **kwargs):
         input=json.dumps(payload).encode("utf-8"),
         capture_output=True,
         timeout=kwargs.get("timeout", 300),
-        env=tool_env(),
+        env={**tool_env(), **(env or {})},
         cwd=kwargs.get("cwd"),
     )
     return done.returncode, done.stdout.decode("utf-8")
@@ -888,6 +888,76 @@ def gate_without_tools(root):
         env=env,
     )
     return json.loads(done.stdout.decode("utf-8"))["reason"]
+
+
+def commit_all(root, message="work"):
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", message)
+
+
+def head(root):
+    return subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+
+class CommittedWorkIntegration(unittest.TestCase):
+    """Committing everything leaves a clean tree, which must not skip the gate."""
+
+    def test_committed_source_without_tests_blocks_against_origin(self):
+        root = make_repo()
+        add_origin(root)
+        write(root, "src/my módule.py", "x = 1\n")
+        commit_all(root)
+        self.assertEqual(missing_categories(gate(root)), set(CATEGORIES))
+
+    def test_committed_source_blocks_against_the_session_start_without_a_remote(self):
+        root = make_repo()
+        start = head(root)
+        write(root, "src/app.py", "x = 1\n")
+        commit_all(root)
+        self.assertEqual(missing_categories(gate(root, env={"KOLIZ_BASE_SHA": start})), set(CATEGORIES))
+
+    def test_committed_tests_count_and_the_checks_run(self):
+        root = make_repo({"Makefile": makefile(unit="exit 1")})
+        start = head(root)
+        add_change(root)
+        commit_all(root)
+        self.assertIn("## unit FAILED", gate(root, env={"KOLIZ_BASE_SHA": start}))
+
+    def test_committed_passing_work_is_allowed(self):
+        root = make_repo({"Makefile": makefile()})
+        start = head(root)
+        add_change(root)
+        commit_all(root)
+        self.assertIsNone(gate(root, env={"KOLIZ_BASE_SHA": start}))
+
+    def test_committed_weakening_blocks_against_the_session_start(self):
+        root = make_repo({"Makefile": makefile(unit="exit 1")})
+        start = head(root)
+        add_change(root)
+        write(root, "Makefile", makefile())
+        commit_all(root)
+        self.assertIn(f"trusted baseline ({start}) in: Makefile.", gate(root, env={"KOLIZ_BASE_SHA": start}))
+
+    def test_missing_session_start_blocks(self):
+        self.assertIn("is missing", gate(make_repo(), env={"KOLIZ_BASE_SHA": "0" * 40}))
+
+    def test_commits_only_on_the_default_branch_are_not_the_agents(self):
+        root = make_repo()
+        git(root, "checkout", "-q", "-b", "feature")
+        git(root, "checkout", "-q", "main")
+        write(root, "src/other.py", "x = 1\n")
+        commit_all(root)
+        add_origin(root)
+        git(root, "checkout", "-q", "feature")
+        self.assertIsNone(gate(root))
+
+    def test_without_jq_the_stop_is_blocked_once(self):
+        root = make_repo()
+        tools = tempfile.mkdtemp()
+        for name in ("bash", "cat", "grep", "git"):
+            os.symlink(shutil.which(name), os.path.join(tools, name))
+        self.assertIn("jq is not installed", gate(root, env={"PATH": tools}))
+        self.assertIsNone(gate(root, {"cwd": root, "stop_hook_active": True}, env={"PATH": tools}))
 
 
 def frontmatter(path):

@@ -16,6 +16,7 @@ Lightweight multi-agent workflow for Claude Code: a `koliz` main agent, 4 option
   - `secret_guard.py` — blocks tool calls that carry live API keys, tokens or private keys.
   - `format_on_edit.py` — runs the formatter a project already uses after edits.
 - `tools/lint_repo.py` — repository linter.
+- `tools/judge.py` + `tools/judge_runtime/` — judges a finished session with acceptance tests the coder never sees (see below).
 - `tools/test_integrity.py` — CLI for the anti-cheat: `check`, `status`, `grant-override`, `revoke-override`, `inspect-command`.
 - `tests/` — run `python3 -m unittest tests.test_lint_repo`; the other test files were written for a larger project and are being triaged.
 - `sandbox/` — Docker Compose + Squid egress-allowlisted container runner (`run.sh`, `Dockerfile`, `docker-compose.yml`, `entrypoint.sh`, `snapshot.sh`, `squid.conf`, `allowed-domains.txt`, `container-settings.json`) that clones the repo into an isolated workspace and fetches branches (including `session-uncommitted`) back for review.
@@ -68,11 +69,11 @@ Nothing is forced. Add only the hooks you want to `~/.claude/settings.json`:
 
 `hooks/koliz_stop_gate.sh` is registered in the frontmatter of `agents/koliz.md`, so it runs only while the koliz agent runs and needs no `settings.json` entry. The install step above copies it to `~/.claude/hooks/team/`. It needs `bash`, `git` and `jq`, so it does not run on native Windows.
 
-When the agent tries to finish in a git repository where source files changed, the gate:
+When the agent tries to finish in a git repository where source files changed (uncommitted, or in commits since the trusted baseline below), the gate:
 
 1. Blocks the stop unless the changed test paths include each of `unit`, `integration`, `system`, `functional` and `security` as a whole word, in the path or file name (for example `tests/security/test_auth.py`; `tests/community/` is not `unit`). Paths with spaces or non-ASCII characters are read raw (`git status -z`).
 2. Runs lint, unit, integration, system, functional and security checks and blocks the stop on any failure, showing the last 40 lines of output. It finds the commands in `package.json` scripts (`lint`, `test:unit`, ..., `security`/`test:security`/`audit`), then in `Makefile` targets, and then for Python projects falls back to `ruff check .`, `pytest -m <category>` and `bandit` (plus `pip-audit -r requirements.txt` when that file exists). A check with no command counts as a failure. All steps share an 840 s budget, under the 900 s hook timeout, and each step is capped at 600 s. A step with no time left fails as `NOT RUN`, so a slow suite can't get the hook killed and let the stop through.
-3. Runs only trusted check definitions. The trusted baseline is the remote default branch (`origin/HEAD`, `origin/main` or `origin/master`), as in `checks_gate.py`; `HEAD` is used only when there is no remote. It blocks while any check-definition file is added, changed or deleted against that baseline, tracked or untracked, so committing a weakened config does not help either. Changing what the checks run needs a human to merge it into the default branch. The protected files are:
+3. Runs only trusted check definitions. The trusted baseline is `KOLIZ_BASE_SHA` when set, else the remote default branch (`origin/HEAD`, `origin/main` or `origin/master`), as in `checks_gate.py`; `HEAD` is used only when there is no remote. `sandbox/run.sh` sets `KOLIZ_BASE_SHA` to the commit the session started from. It blocks while any check-definition file is added, changed or deleted against that baseline, tracked or untracked, so committing a weakened config does not help either. Changing what the checks run needs a human to merge it into the default branch. The protected files are:
    - the build files and lockfiles (`package.json`, the npm/pnpm/yarn lockfiles and rc files, `Makefile`);
    - the Python config (`pyproject.toml`, `setup.cfg`, `setup.py`, `pytest.ini`, `tox.ini`, `requirements*.txt`) and every `conftest.py`;
    - the lint configs (ruff, bandit, flake8, mypy, ESLint) and the test-runner and `tsconfig*.json` configs;
@@ -90,10 +91,12 @@ When the agent tries to finish in a git repository where source files changed, t
 
    **Known limit:** the gate does not check the integrity of installed environments. `sitecustomize.py`, `usercustomize.py` and `*.pth` are caught only outside the skipped dependency folders. Inside a `.venv`/`venv` they are normal for installed packages, so checking them there would always block. To cover that case, run the checks in a fresh environment built outside the agent's reach.
 
-   **Known limit:** the baseline comes from local refs. An agent with shell access could rewrite them with `git update-ref` or `git remote set-url`. Pair the gate with a guard that denies those commands, or pin the baseline outside the agent's reach.
+   **Known limit:** without a remote or `KOLIZ_BASE_SHA`, the gate cannot see committed work. It also judges only the branch that is checked out when the agent stops.
+
+   **Known limit:** outside the sandbox, the baseline comes from local refs. An agent with shell access could rewrite them with `git update-ref` or `git remote set-url`. Pair the gate with a guard that denies those commands, or pin the baseline outside the agent's reach.
 4. Treats check output as untrusted. The block reason carries only an excerpt, with ANSI and control characters stripped, the last 40 lines, at most 4000 bytes, wrapped in `<<<untrusted check output>>>` markers. The full output goes to a private (0600) `mktemp` log, whose path is in the reason.
 
-It does nothing when no source file changed, outside a git repository, or on the second stop attempt in a row (`stop_hook_active`), so it cannot loop.
+It does nothing when no source file changed, outside a git repository, or on the second stop attempt in a row (`stop_hook_active`), so it cannot loop. Without `jq` it blocks once and says so.
 
 ### Windows
 
@@ -158,3 +161,33 @@ Run Claude Code (launched with `--agent koliz`) inside a read-only container on 
 ```
 
 Session commits and any uncommitted snapshot (`sandbox/session-uncommitted`) are fetched into `refs/remotes/sandbox/*` for inspection before merging.
+
+The entrypoint links the hooks into the container's `~/.claude/hooks/team/`, so the stop gate and `readonly_guard.py` run there. The image has no `ruff`, `pytest` or `bandit`: for a project that needs them, the gate reports the missing command and blocks the first stop.
+
+### Hidden acceptance tests
+
+`tools/judge.py` runs on the host after a sandbox session. It tests the fetched commit with acceptance tests that were never in the coder's container, repository or network. It needs Docker, `git` and Python 3.10+.
+
+```bash
+python3 tools/judge.py init ~/.local/share/koliz/vault/login      # creates task.json, spec.md and tests/
+# fill them in (below), then lock them:
+python3 tools/judge.py freeze ~/.local/share/koliz/vault/login --project /path/to/repo
+./sandbox/run.sh --project /path/to/repo                          # give the coder spec.md, nothing else
+python3 tools/judge.py run ~/.local/share/koliz/vault/login --project /path/to/repo --candidate sandbox/main
+python3 tools/judge.py scan ~/.local/share/koliz/vault/login --project /path/to/repo --volume <name>_agent-home
+```
+
+- **`task.json`**: `base` is the full commit the coder starts from. `requirements` maps each ID in the spec to `new` or `regression`. `image` runs the candidate and must already hold its dependencies, because nothing is installed and there is no network. `mode` is `cli`, or `http` with `serve` (the start command) and `port`. In `cli` mode the image needs `python3`.
+- **Tests** are `unittest` files under `tests/`. Each method is named for its requirement (`test_R1_rejects_expired_token`), and each file carries the marker comment that `init` prints. Reach the candidate with `from koliz_target import run, URL`; it can't be imported.
+- **`freeze`** runs the tests on `base`. Every `new` test must fail there and every `regression` test must pass. It then stores a hash, and `run` refuses changed tests.
+- **`run`** prints pass or fail per requirement. Only that output is fit to show the coder; the logs in the task folder quote the tests. A task allows three commits, then a person decides. Judging the same commit again returns the recorded verdict.
+- **`scan`** looks for the marker in every git object, the working files and, with `--volume`, the coder's saved sessions.
+
+Limits:
+
+- Only sandbox sessions are covered. `claude --agent koliz` on the host runs as you and can read the task folder.
+- The task folder must be outside any git repository and closed to other users; the tool checks both.
+- `scan` finds copied files, not a paraphrase. Pasting a log into the coder's chat breaks the guarantee.
+- The candidate sees the inputs the tests send while it is judged. Its container is then deleted.
+- Libraries need a small command-line or HTTP wrapper to be tested.
+- Hidden tests can be wrong too. If one demands something the spec doesn't say, drop the test and fix the spec in a new task.

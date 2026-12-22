@@ -4,12 +4,43 @@
 # (2) run lint, unit, integration, system, functional, security; block on any failure.
 set -u
 input=$(cat)
+# Without jq the gate can neither read its input nor report, so say so instead of
+# letting every stop through.
+if ! command -v jq >/dev/null 2>&1; then
+  printf '%s' "$input" | grep -qE '"stop_hook_active"[[:space:]]*:[[:space:]]*true' && exit 0
+  printf '%s\n' '{"decision":"block","reason":"koliz-gate: jq is not installed, so no check could run. Ask the user to install it."}'
+  exit 0
+fi
 [ "$(printf '%s' "$input" | jq -r '.stop_hook_active // false')" = "true" ] && exit 0
 dir=$(printf '%s' "$input" | jq -r '.cwd // empty'); dir=${dir:-${CLAUDE_PROJECT_DIR:-$PWD}}
 cd "$dir" 2>/dev/null || exit 0
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0
 
 block() { jq -n --arg r "$1" '{decision:"block",reason:$r}'; exit 0; }
+
+# The trusted baseline. KOLIZ_BASE_SHA is the commit the sandbox session started from: run.sh
+# sets it in the container's environment, which the agent's own shell commands cannot change
+# for this hook. Otherwise it is the remote default branch, else HEAD (see Phase 2).
+if [ -n "${KOLIZ_BASE_SHA:-}" ]; then
+  git rev-parse -q --verify "$KOLIZ_BASE_SHA^{commit}" >/dev/null 2>&1 \
+    || block "koliz-gate: the session's start commit ($KOLIZ_BASE_SHA) is missing, so the changes cannot be verified. Ask the user."
+  base=$KOLIZ_BASE_SHA
+else
+  base=""
+  for ref in origin/HEAD origin/main origin/master HEAD; do
+    if git rev-parse -q --verify "$ref^{commit}" >/dev/null 2>&1; then base=$ref; break; fi
+  done
+fi
+
+# Committed work counts too, otherwise committing everything would skip the gate. Compare with
+# the merge base, so commits that only the baseline has are not taken for the agent's.
+committed=""
+if [ -n "$base" ]; then
+  fork=$(git merge-base "$base" HEAD 2>/dev/null) || fork=$base
+  committed=$(git diff --name-only -z -M "$fork" HEAD -- | while IFS= read -r -d '' p; do printf '%s\n' "$p"; done
+    exit "${PIPESTATUS[0]}") \
+    || block "koliz-gate: could not list the commits since $base (git diff failed). Ask the user."
+fi
 
 # -uall: list every untracked file, not just "tests/" for a new folder,
 # otherwise new test files never show their category in the path.
@@ -27,6 +58,8 @@ changed=$(git status --porcelain=v2 -z -uall | while IFS= read -r -d '' entry; d
     '?') printf '%s\n' "${entry:2}" ;;
   esac
 done)
+[ -n "$committed" ] && changed="$changed
+$committed"
 [ -z "$changed" ] && exit 0
 testre='(^|/)(tests?|__tests__|spec|e2e)(/|$)|\.(test|spec)\.|(^|/)test_[^/]*\.py$|_test\.(go|py)$'
 src=$(printf '%s\n' "$changed" | grep -E '\.(ts|tsx|js|jsx|mjs|py|go|rs|java|rb|php|c|cc|cpp|cs|kt|swift)$' | grep -vE "$testre")
@@ -44,18 +77,15 @@ done
 # ---- Phase 2: run suites (auto-detected)
 # Trust: the agent this gate polices must not be able to pass a check by
 # rewriting what the check runs (e.g. "test:unit": "true"), and committing the
-# rewrite must not help either. Like checks_gate.py, the trusted baseline is the
-# remote default branch (origin/HEAD, origin/main, origin/master); HEAD is used
-# only when there is no remote. Any added, changed or deleted check-definition
+# rewrite must not help either. The trusted baseline ($base, set above) is the
+# session's start commit in the sandbox, else, like checks_gate.py, the remote
+# default branch (origin/HEAD, origin/main, origin/master); HEAD is used only
+# when there is no remote. Any added, changed or deleted check-definition
 # file (tracked or untracked) versus that baseline blocks: changing what the
 # checks run needs a human to merge it into the default branch first.
-# Known limit: the baseline is read from local refs, which an agent with shell
-# access can rewrite (git update-ref, git remote set-url). Pair this gate with a
+# Known limit: outside the sandbox the baseline is read from local refs, which an
+# agent with shell access can rewrite (git update-ref, git remote set-url). Pair this gate with a
 # guard that denies those commands, or pin the baseline outside the agent's reach.
-base=""
-for ref in origin/HEAD origin/main origin/master HEAD; do
-  if git rev-parse -q --verify "$ref^{commit}" >/dev/null 2>&1; then base=$ref; break; fi
-done
 [ -z "$base" ] && block "koliz-gate: no commit yet, so the check definitions cannot be verified. Commit the build/test config, then finish again."
 # Matched at any depth: nested packages and sub-projects have their own configs.
 cfg_names=(

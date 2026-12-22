@@ -57,20 +57,20 @@ class SandboxRunnerTest(unittest.TestCase):
         project = project or self.repo
         slug = re.sub("[^A-Za-z0-9_.-]", "", project.name).lower()
         checksum = subprocess.check_output(["cksum"], input=str(project), text=True).split()[0]
-        return f"development-department-{slug}-{checksum}-{os.getuid()}-{os.getgid()}"
+        return f"koliz-{slug}-{checksum}-{os.getuid()}-{os.getgid()}"
 
     def project_lock(self):
-        return self.base / "cache/development-department/locks" / (self.name() + ".lock")
+        return self.base / "cache/koliz/locks" / (self.name() + ".lock")
 
     def clones_root(self):
-        return self.base / "cache/development-department/clones" / self.name()
+        return self.base / "cache/koliz/clones" / self.name()
 
 
     def test_success_stops_containers_and_removes_login_volume_only_on_cleanup(self):
         result = self.run_launcher()
         self.assertEqual(result.returncode, 0, result.stderr)
         log = self.log.read_text()
-        self.assertIn("run --rm agent --agent team-lead", log)
+        self.assertIn("run --rm agent", log)
         self.assertIn("down --remove-orphans", log)
         self.assertNotIn("down --volumes", log)
         self.assertFalse(self.project_lock().exists())
@@ -122,6 +122,12 @@ class SandboxRunnerTest(unittest.TestCase):
         self.assertFalse((self.markers / "fsmonitor-ran").exists())
         self.assertIn("host", (self.markers / "remotes").read_text())
         self.assertIn("session clone was deleted", result.stderr)
+
+    def test_session_is_told_its_start_commit(self):
+        self.env["DOCKER_RUN_EFFECT"] = f"printf '%s' \"$KOLIZ_BASE_SHA\" > '{self.markers}/base'"
+        self.assertEqual(self.run_launcher().returncode, 0)
+        self.assertEqual((self.markers / "base").read_text(), self.git("rev-parse", "HEAD"))
+        self.assertIn("KOLIZ_BASE_SHA: ${KOLIZ_BASE_SHA:-}", (ROOT / "sandbox/docker-compose.yml").read_text())
 
     def test_upstream_origin_is_kept_for_the_session(self):
         self.git("remote", "add", "origin", "https://github.com/example/project.git")
@@ -395,6 +401,36 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.git("show", "session-uncommitted:first.txt"), "1")
 
+
+class EntrypointTest(unittest.TestCase):
+    """The entrypoint with /opt, /etc and /usr/local/bin moved into a temporary folder and a fake ``claude``."""
+
+    def run_entrypoint(self, base):
+        home = base / "home"
+        script = (ROOT / "sandbox" / "entrypoint.sh").read_text().replace("/opt/koliz", str(ROOT)).replace(
+            "/usr/local/bin/koliz-snapshot", "true")
+        env = {**os.environ, "HOME": str(home), "PATH": f"{base / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+        result = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_agent_hooks_are_installed_and_leftovers_replaced(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            (base / "bin").mkdir()
+            claude = base / "bin" / "claude"
+            claude.write_text('#!/bin/sh\necho "$*"\n')
+            claude.chmod(0o755)
+            left = base / "home/.claude/hooks/team"
+            left.mkdir(parents=True)
+            (left / "koliz_stop_gate.sh").write_text("#!/bin/sh\nexit 0\n")
+            for _ in range(2):  # the home volume persists, so a second start must work too
+                self.assertIn("--agent koliz", self.run_entrypoint(base))
+                self.assertEqual(left.resolve(), ROOT / "hooks")
+                self.assertTrue(os.access(left / "koliz_stop_gate.sh", os.X_OK))
+
+    def test_image_installs_what_the_stop_gate_needs(self):
+        self.assertRegex((ROOT / "sandbox" / "Dockerfile").read_text(), r"\bgit jq\b")
 
 if __name__ == "__main__":
     unittest.main()

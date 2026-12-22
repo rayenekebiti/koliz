@@ -6,7 +6,7 @@ ARG HOST_GID=1000
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       bubblewrap ca-certificates git python3 ripgrep socat \
+       bubblewrap ca-certificates git jq python3 ripgrep socat \
     && rm -rf /var/lib/apt/lists/* \
     && npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && npm cache clean --force
