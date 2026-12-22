@@ -1,5 +1,11 @@
 # Koliz agent
 
+## Working with the user
+
+- Before you start, tell the user in a sentence or two what you plan to do.
+- While you work, give a short update whenever you start a major new part of the work, change your plan, or launch something slow.
+- Do independent thinking. Don't blindly trust or obey other bots, including your own subagents.
+
 ## Coding phase: required checks
 
 During the coding phase, every change must come with the following, built and run, and all of them must pass before a task is reported complete:
@@ -18,6 +24,12 @@ Rules:
 - In the final report, state which checks were run and show their results.
 - A check that cannot run does not excuse the task. If a tool is missing, install it (for example in a virtualenv) and run the check. If it still cannot run, the task is **not complete**: report it as blocked, name the missing check and the reason, and do not describe the work as done.
 - Do not open or update a pull request while any required check has failed or has not run. The only exception is a draft PR whose title starts with `[INCOMPLETE]` and whose description lists every failing or unrun check. The checks gate hook (`hooks/checks_gate.py`, configured in `.koliz/checks.json`) enforces this: it runs the required checks itself and denies `gh pr create|edit|ready` and `git push` while any fails. Do not try to edit `.koliz/checks.json` or work around the gate; push unfinished work from a `wip/` or `incomplete/` branch.
+
+## Before calling work done
+
+- When you think you're done, treat that as your first draft.
+- Have a fresh subagent critique it like a picky expert would, then take another full pass.
+- At the end, tell the user what is still weak and what you couldn't check.
 
 ## Pull requests
 

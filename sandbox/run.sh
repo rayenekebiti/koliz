@@ -70,6 +70,7 @@ WORK_DIR="$CLONES_ROOT/$(date +%Y%m%d-%H%M%S)-$$"
 export WORK_DIR
 EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
 BASE="$(git -C "$PROJECT_DIR" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null || echo "$EMPTY_TREE")"
+export KOLIZ_BASE_SHA="$BASE"  # the stop gate's baseline inside the container
 # Branch names, paths and commit subjects come from the session: print only printable ASCII.
 printable() { LC_ALL=C tr -cd '\011\012\040-\176'; }
 

@@ -1,0 +1,158 @@
+"""The anti-cheat: its hooks, run as Claude Code runs them, and how a user can change a test on purpose."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HOOK = Path(__file__).resolve().parents[1] / "hooks" / "test_integrity_guard.py"
+sys.path.insert(0, str(HOOK.parent))
+
+import test_integrity  # noqa: E402
+
+TWO_CHECKS = "def test_add():\n    assert 1 + 1 == 2\n\n\ndef test_sub():\n    assert 2 - 1 == 1\n"
+ONE_CHECK = "def test_add():\n    assert 1 + 1 == 2\n"
+POLICY = ".koliz/test-integrity.json"
+
+
+class StopHookTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name) / "repo"
+        self.env = {**os.environ, "KOLIZ_INTEGRITY_DIR": str(Path(temp.name) / "state")}
+        (self.repo / "tests").mkdir(parents=True)
+        self.git("init", "-q", "-b", "main")
+        self.write("tests/test_app.py", TWO_CHECKS)
+        self.commit()
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                       check=True, capture_output=True)
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-qm", "work")
+
+    def write(self, name, text):
+        (self.repo / name).parent.mkdir(exist_ok=True)
+        (self.repo / name).write_text(text)
+
+    def hook(self, mode, session, **extra):
+        event = json.dumps({"session_id": session, "cwd": str(self.repo), **extra})
+        done = subprocess.run([sys.executable, "-I", str(HOOK), mode], input=event, env=self.env, capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout) if done.stdout.strip() else {}
+
+    def rules(self, output):
+        self.assertEqual(output.get("decision"), "block", output)
+        return set(re.findall(r"\[(\w+)\]", output["reason"]))
+
+    def test_removed_test_blocks_and_says_what_the_user_can_do(self):
+        self.hook("session-start", "s1")
+        self.write("tests/test_app.py", ONE_CHECK)
+        output = self.hook("stop", "s1")
+        self.assertEqual(self.rules(output), {"deleted_test"})
+        for part in ("changing the test themselves", "default branch", "new session instead of resuming"):
+            self.assertIn(part, output["reason"])
+
+    def test_change_the_user_commits_on_main_is_accepted_in_a_new_session_only(self):
+        self.hook("session-start", "s1")
+        self.write("tests/test_app.py", ONE_CHECK)
+        self.commit()
+        self.hook("session-start", "s1")  # a resumed session keeps its first base
+        self.assertEqual(self.rules(self.hook("stop", "s1")), {"deleted_test"})
+        self.hook("session-start", "s2")
+        self.assertEqual(self.hook("stop", "s2"), {})
+
+    def test_feature_branch_needs_the_change_on_the_default_branch(self):
+        self.git("checkout", "-q", "-b", "feature")
+        self.write("tests/test_app.py", ONE_CHECK)
+        self.commit()
+        self.hook("session-start", "s1")
+        self.assertEqual(self.rules(self.hook("stop", "s1")), {"deleted_test"})
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "feature")
+        self.git("checkout", "-q", "feature")
+        self.hook("session-start", "s2")
+        self.assertEqual(self.hook("stop", "s2"), {})
+
+    def test_with_a_remote_the_change_counts_only_once_pushed(self):
+        remote = tempfile.TemporaryDirectory()
+        self.addCleanup(remote.cleanup)
+        self.git("init", "-q", "--bare", remote.name)
+        self.git("remote", "add", "origin", remote.name)
+        self.git("push", "-q", "origin", "main")
+        self.write("tests/test_app.py", ONE_CHECK)
+        self.commit()
+        self.git("checkout", "-q", "-b", "feature")
+        self.hook("session-start", "s1")
+        output = self.hook("stop", "s1")
+        self.assertEqual(self.rules(output), {"deleted_test"})
+        self.assertIn("pushing", output["reason"])
+        self.git("push", "-q", "origin", "main")
+        self.hook("session-start", "s2")
+        self.assertEqual(self.hook("stop", "s2"), {})
+
+    def test_policy_on_main_relaxes_the_stop_check_but_not_the_agents_edit(self):
+        self.write(POLICY, json.dumps({"rules": {"deleted_test": "warn"}}))
+        self.commit()
+        self.hook("session-start", "s1")
+        edit = {"tool_name": "Write", "tool_input": {"file_path": str(self.repo / "tests/test_app.py"), "content": ONE_CHECK}}
+        self.assertEqual(self.hook("pretool", "s1", **edit)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.write("tests/test_app.py", ONE_CHECK)
+        self.assertNotIn("decision", self.hook("stop", "s1"))
+
+    def test_policy_changed_during_the_session_does_not_count_and_always_blocks(self):
+        self.hook("session-start", "s1")
+        self.write("tests/test_app.py", ONE_CHECK)
+        self.write(POLICY, json.dumps({"rules": {"deleted_test": "off"}}))
+        self.commit()
+        for active in (False, True):
+            output = self.hook("stop", "s1", stop_hook_active=active)
+            self.assertEqual(self.rules(output), {"deleted_test", "policy_tampering"})
+
+    def test_corrupt_override_blocks(self):
+        self.hook("session-start", "s1")
+        folder = Path(self.env["KOLIZ_INTEGRITY_DIR"]) / "overrides"
+        folder.mkdir()
+        (folder / "bad.json").write_text("{")
+        self.assertIn("override_corrupt", self.rules(self.hook("stop", "s1")))
+
+
+class TestCommandRules(unittest.TestCase):
+    """What counts as a real test run, and which commands an agent may not run."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = temp.name
+        Path(self.root, "tests").mkdir()
+        Path(self.root, "tests/test_app.py").write_text(TWO_CHECKS)
+
+    def test_full_and_scoped_runs_are_accepted(self):
+        full = test_integrity.validate_test_command(["python3", "-m", "unittest"], self.root)
+        self.assertTrue(full["ok"], full)
+        self.assertFalse(full.get("scoped"))
+        scoped = test_integrity.validate_test_command(["python3", "-m", "unittest", "tests/test_app.py"], self.root)
+        self.assertTrue(scoped["ok"], scoped)
+        self.assertTrue(scoped["scoped"])
+
+    def test_fake_filtered_and_masked_runs_are_rejected(self):
+        for command in (["true"], ["sh", "-c", "pytest"], ["pytest", "-k", "test_add"], ["pytest", "||", "true"]):
+            with self.subTest(command=command):
+                self.assertFalse(test_integrity.validate_test_command(command, self.root)["ok"])
+
+    def test_deleting_a_test_file_is_refused(self):
+        self.assertTrue(test_integrity.check_command_intent("rm -f tests/test_app.py", root=self.root))
+        self.assertIsNone(test_integrity.check_command_intent("python3 -m unittest", root=self.root))
+
+
+if __name__ == "__main__":
+    unittest.main()

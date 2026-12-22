@@ -12,10 +12,17 @@ sys.path.insert(0, str(ROOT / "hooks"))
 sys.path.insert(0, str(ROOT))
 
 from tests.mocks import TempGitRepo  # noqa: E402
-import evidence_gate  # noqa: E402
 import test_integrity  # noqa: E402
 import test_integrity_guard  # noqa: E402
-import verification  # noqa: E402
+
+try:
+    import evidence_gate
+except ImportError:  # not in this repository: only the tests that use it fail
+    evidence_gate = None
+try:
+    import verification
+except ImportError:  # not in this repository: only the tests that use it fail
+    verification = None
 
 
 class FileClassificationTests(unittest.TestCase):

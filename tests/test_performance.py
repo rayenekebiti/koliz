@@ -24,8 +24,16 @@ if str(REPO_ROOT) not in sys.path:
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import lint_repo  # noqa: E402
-from tests.mocks import MockLangfuseServer, TempGitRepo  # noqa: E402
+from tests.mocks import TempGitRepo  # noqa: E402
+
+try:
+    import lint_repo
+except ImportError:  # not in this repository: only the tests that use it fail
+    lint_repo = None
+try:
+    from tests.mocks import MockLangfuseServer
+except ImportError:  # not in this repository: only the tests that use it fail
+    MockLangfuseServer = None
 
 PRETOOL_BUDGET_MS = 150.0
 LINT_REPO_BUDGET_MS = 1500.0

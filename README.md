@@ -11,25 +11,28 @@ Lightweight multi-agent workflow for Claude Code: a `koliz` main agent, 4 option
   - `test-writer` — edge cases, error paths, permissions, regression, and E2E tests.
   - `security-reviewer` — read-only security audit of diffs and auth/access flows.
 - `hooks/` — small, stdlib-only, opt-in Claude Code hooks (register them in `~/.claude/settings.json`, see below):
-  - `test_integrity_guard.py` + `integrity/` — **test anti-cheat.** Blocks edits that skip, delete, empty or weaken tests or test config, shell commands that filter or mask test runs, and (at the end of the session) any such change across the whole session's diff. It also catches production code that branches on "am I under test", lowered coverage thresholds, CI test steps allowed to fail, and rewritten snapshots, and it warns when code changed after the last passing test run. Rules are `block` or `warn` per repo in `.koliz/test-integrity.json`; only a human can change that file or grant an override (`tools/test_integrity.py grant-override`, which needs a real terminal).
+  - `test_integrity_guard.py` + `integrity/` — **test anti-cheat.** Blocks edits that skip, delete, empty or weaken tests or test config, shell commands that filter or mask test runs, and (at the end of the session) any such change across the whole session's diff. It also catches production code that branches on "am I under test", lowered coverage thresholds, CI test steps allowed to fail, and rewritten snapshots, and it warns when code changed after the last passing test run. Rules are `block` or `warn` per repo in `.koliz/test-integrity.json`; only a human can change that file. A policy change counts once it is on the default branch (pushed, if there is a remote), merged into the working branch, and a new session starts, and it relaxes only the check at the end of the session: the agent's own edits to tests stay blocked. To change a test on purpose, make the change yourself in the same way.
   - `readonly_guard.py` — keeps the read-only agents (`security-reviewer`, `codebase-scout`) from changing files.
   - `secret_guard.py` — blocks tool calls that carry live API keys, tokens or private keys.
   - `format_on_edit.py` — runs the formatter a project already uses after edits.
-- `tools/lint_repo.py` — repository linter.
-- `tools/test_integrity.py` — CLI for the anti-cheat: `check`, `status`, `grant-override`, `revoke-override`, `inspect-command`.
-- `tests/` — run `python3 -m unittest tests.test_lint_repo`; the other test files were written for a larger project and are being triaged.
+- `skills/` — third-party skills, copied from the sources listed in `skills/UPSTREAM.md`:
+  - `install-anti-slop` — installs the anti-slop Oxlint rules in a TypeScript or JavaScript project. Claude can start it when you ask for something that matches, or you can type `/install-anti-slop`. The skill does no linting itself: the rules run whenever that project's lint command runs Oxlint. Expect the koliz stop gate to block once after an install, because it adds `.ts` files and changes `package.json`: review and merge the install yourself. Its authors recommend [`cloudflare/oxlint-config`](https://github.com/cloudflare/oxlint-config) instead for new installs.
+  - `interrogate` — several subagents try to break a change, and only findings proven by a run are reported. It runs when you type `/interrogate`; Claude is not offered it. The other folders are skills it uses, and each is also a command, such as `/arena`.
+- `tests/` — run `python3 -m unittest tests.test_checks_gate` (or `tests.test_koliz_stop_gate`, which needs `jq`, `ruff`, `pytest` and `bandit`); some of the other test files were written for a larger project and are being triaged.
 - `sandbox/` — Docker Compose + Squid egress-allowlisted container runner (`run.sh`, `Dockerfile`, `docker-compose.yml`, `entrypoint.sh`, `snapshot.sh`, `squid.conf`, `allowed-domains.txt`, `container-settings.json`) that clones the repo into an isolated workspace and fetches branches (including `session-uncommitted`) back for review.
 
 ## Quick start
 
 ### Local setup
 
-Copy the agents and hooks into `~/.claude/`:
+Copy the agents, hooks and skills into `~/.claude/`. This overwrites anything there with the same name, so check for skills of your own called, for example, `arena`:
 
 ```bash
-mkdir -p ~/.claude/agents ~/.claude/hooks/team
+mkdir -p ~/.claude/agents ~/.claude/hooks/team ~/.claude/skills ~/.claude/docs/harness
 cp agents/*.md ~/.claude/agents/
 cp -r hooks/. ~/.claude/hooks/team/
+cp -r skills/. ~/.claude/skills/
+cp docs/harness/claude-code.md ~/.claude/docs/harness/
 chmod +x ~/.claude/hooks/team/*.py ~/.claude/hooks/team/*.sh
 ```
 
@@ -68,11 +71,11 @@ Nothing is forced. Add only the hooks you want to `~/.claude/settings.json`:
 
 `hooks/koliz_stop_gate.sh` is registered in the frontmatter of `agents/koliz.md`, so it runs only while the koliz agent runs and needs no `settings.json` entry. The install step above copies it to `~/.claude/hooks/team/`. It needs `bash`, `git` and `jq`, so it does not run on native Windows.
 
-When the agent tries to finish in a git repository where source files changed, the gate:
+When the agent tries to finish in a git repository where source files changed (uncommitted, or in commits since the trusted baseline below), the gate:
 
 1. Blocks the stop unless the changed test paths include each of `unit`, `integration`, `system`, `functional` and `security` as a whole word, in the path or file name (for example `tests/security/test_auth.py`; `tests/community/` is not `unit`). Paths with spaces or non-ASCII characters are read raw (`git status -z`).
-2. Runs lint, unit, integration, system, functional and security checks and blocks the stop on any failure, showing the last 40 lines of output. It finds the commands in `package.json` scripts (`lint`, `test:unit`, ..., `security`/`test:security`/`audit`), then in `Makefile` targets, and then for Python projects falls back to `ruff check .`, `pytest -m <category>` and `bandit` (plus `pip-audit -r requirements.txt` when that file exists). A check with no command counts as a failure. All steps share an 840 s budget, under the 900 s hook timeout, and each step is capped at 600 s. A step with no time left fails as `NOT RUN`, so a slow suite can't get the hook killed and let the stop through.
-3. Runs only trusted check definitions. The trusted baseline is the remote default branch (`origin/HEAD`, `origin/main` or `origin/master`), as in `checks_gate.py`; `HEAD` is used only when there is no remote. It blocks while any check-definition file is added, changed or deleted against that baseline, tracked or untracked, so committing a weakened config does not help either. Changing what the checks run needs a human to merge it into the default branch. The protected files are:
+2. Runs lint, unit, integration, system, functional and security checks and blocks the stop on any failure, showing the last 40 lines of output. It finds the commands in `package.json` scripts (`lint`, `test:unit`, ..., `security`/`test:security`/`audit`), then in `Makefile` targets, and then for Python projects falls back to `ruff check .`, `pytest -m <category>` and `bandit` (plus `pip-audit -r requirements.txt` when that file exists). A check with no command counts as a failure. All steps share an 820 s budget, under the 900 s hook timeout, and each step is capped at 600 s. A step with no time left fails as `NOT RUN`, so a slow suite can't get the hook killed and let the stop through.
+3. Runs only trusted check definitions. The trusted baseline is `KOLIZ_BASE_SHA` when set, else the remote default branch (`origin/HEAD`, `origin/main` or `origin/master`), as in `checks_gate.py`; `HEAD` is used only when there is no remote. `sandbox/run.sh` sets `KOLIZ_BASE_SHA` to the commit the session started from. It blocks while any check-definition file is added, changed or deleted against that baseline, tracked or untracked, so committing a weakened config does not help either. Changing what the checks run needs a human to merge it into the default branch. The protected files are:
    - the build files and lockfiles (`package.json`, the npm/pnpm/yarn lockfiles and rc files, `Makefile`);
    - the Python config (`pyproject.toml`, `setup.cfg`, `setup.py`, `pytest.ini`, `tox.ini`, `requirements*.txt`) and every `conftest.py`;
    - the lint configs (ruff, bandit, flake8, mypy, ESLint) and the test-runner and `tsconfig*.json` configs;
@@ -90,10 +93,12 @@ When the agent tries to finish in a git repository where source files changed, t
 
    **Known limit:** the gate does not check the integrity of installed environments. `sitecustomize.py`, `usercustomize.py` and `*.pth` are caught only outside the skipped dependency folders. Inside a `.venv`/`venv` they are normal for installed packages, so checking them there would always block. To cover that case, run the checks in a fresh environment built outside the agent's reach.
 
-   **Known limit:** the baseline comes from local refs. An agent with shell access could rewrite them with `git update-ref` or `git remote set-url`. Pair the gate with a guard that denies those commands, or pin the baseline outside the agent's reach.
+   **Known limit:** without a remote or `KOLIZ_BASE_SHA`, the gate cannot see committed work. It also judges only the branch that is checked out when the agent stops.
+
+   **Known limit:** outside the sandbox, the baseline comes from local refs. An agent with shell access could rewrite them with `git update-ref` or `git remote set-url`. Pair the gate with a guard that denies those commands, or pin the baseline outside the agent's reach.
 4. Treats check output as untrusted. The block reason carries only an excerpt, with ANSI and control characters stripped, the last 40 lines, at most 4000 bytes, wrapped in `<<<untrusted check output>>>` markers. The full output goes to a private (0600) `mktemp` log, whose path is in the reason.
 
-It does nothing when no source file changed, outside a git repository, or on the second stop attempt in a row (`stop_hook_active`), so it cannot loop.
+It does nothing when no source file changed, outside a git repository, or on the second stop attempt in a row (`stop_hook_active`), so it cannot loop. Without `jq` it blocks once and says so.
 
 ### Windows
 
@@ -102,9 +107,11 @@ The agents (`agents/*.md`) are plain Markdown and work as they are. The hooks us
 - **Install** (PowerShell):
 
   ```powershell
-  New-Item -ItemType Directory -Force "$HOME\.claude\agents", "$HOME\.claude\hooks\team" | Out-Null
+  New-Item -ItemType Directory -Force "$HOME\.claude\agents", "$HOME\.claude\hooks\team", "$HOME\.claude\skills", "$HOME\.claude\docs\harness" | Out-Null
   Copy-Item agents\*.md "$HOME\.claude\agents\"
   Copy-Item -Recurse -Force hooks\* "$HOME\.claude\hooks\team\"
+  Copy-Item -Recurse -Force skills\* "$HOME\.claude\skills\"
+  Copy-Item docs\harness\claude-code.md "$HOME\.claude\docs\harness\"
   ```
 
 - **Hook commands:** Windows usually has no `python3`. Use `python` (or `py -3`) in the `command` fields. Claude Code on Windows normally runs hook commands through Git Bash, so `"$HOME"` still works (check this on your setup):
@@ -113,7 +120,7 @@ The agents (`agents/*.md`) are plain Markdown and work as they are. The hooks us
   {"type": "command", "command": "python -I \"$HOME\"/.claude/hooks/team/secret_guard.py", "timeout": 10}
   ```
 
-  Replace `python3` with `python` in every command above, including the `grant-override` command in hook messages.
+  Replace `python3` with `python` in every command above.
 - **Agent hooks:** `agents/codebase-scout.md` and `agents/security-reviewer.md` each declare a `readonly_guard.py` hook in their front matter with `python3 -I`. Edit the installed copies in `%USERPROFILE%\.claude\agents\` and change `python3` to `python` (or `py -3`). A hook command that fails to start does not block the tool call, so until you edit them the read-only guard does not run on those two agents.
 - **Formatter:** the standard library cannot read file owners or ACLs on Windows, so `format_on_edit.py` trusts no project-local tool there. It will not run `node_modules\.bin\prettier` or `.venv\Scripts\ruff.exe`. It uses `ruff`, `gofmt` and `rustfmt` from `PATH` only, and Prettier is not run on Windows. A `.cmd` or `.bat` launcher is also skipped for file names that contain `& | < > ^ % ! " ( )`.
 - **Protected state directory:** the integrity state directory is created with mode `0700`, which Windows ignores. Keep it under your own user profile.
@@ -158,3 +165,5 @@ Run Claude Code (launched with `--agent koliz`) inside a read-only container on 
 ```
 
 Session commits and any uncommitted snapshot (`sandbox/session-uncommitted`) are fetched into `refs/remotes/sandbox/*` for inspection before merging.
+
+The entrypoint links the hooks into the container's `~/.claude/hooks/team/`, so the stop gate and `readonly_guard.py` run there. The gate runs the project's own tests as a hook. Claude Code's Bash sandbox may not cover hooks, so those tests may be able to read the login in `~/.claude`, which Bash commands cannot; the container and its egress allowlist still apply. The image has no `ruff`, `pytest` or `bandit`: for a project that needs them, the gate reports the missing command and blocks the first stop.
