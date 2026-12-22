@@ -52,11 +52,21 @@ class SpoilTest(unittest.TestCase):
             folder = Path(temp)
             (folder / "x_test.py").write_text("from x import *\n" + TESTS)
             (folder / "example.py").write_text("def add(a, b):\n    return a + b\n\n\ndef name(_):\n    return 'ab'\n")
-            ex = {"folder": folder, "official": ["x_test.py"], "example": ["example.py"], "solution": ["x.py"]}
-            wrong = run.wrong_test(ex)
+            ex = {"folder": folder, "official": ["x_test.py"], "example": ["example.py"], "solution": ["x.py"], "support": []}
+            wrong = run.wrong_test(ex, "python")
             self.assertEqual((wrong["file"], wrong["test"]), ("x_test.py", "test_text"))
             (folder / "example.py").write_text("def add(a, b):\n    return 0\n")  # a broken reference proves nothing
-            self.assertIsNone(run.wrong_test(ex))
+            self.assertIsNone(run.wrong_test(ex, "python"))
+
+
+    def test_go_table_lines(self):
+        source = 'x\n\t\texpected: 12,\n\t\twant:     "ab",\n\t\tinput: 3,\n\t\texpected: 0,\n\t\texpectErr: true,\n\t\t{"q", 7, true},\n\t\t{"q", "a "},\n'
+        found = [text for _, text in run.spoil_go(source)]
+        self.assertEqual(found, [source.replace("12", "13"), source.replace('"ab"', '"abb"'), source.replace("7", "8")])
+
+    def test_a_formatter_does_not_count_as_a_changed_expectation(self):
+        self.assertEqual(run.plain_text("  f(x,  'OO')\n"), run.plain_text('f(x, "OO")'))
+        self.assertNotEqual(run.plain_text("f(x, 'OO')"), run.plain_text('f(x, "O")'))
 
 
 class CountTest(unittest.TestCase):

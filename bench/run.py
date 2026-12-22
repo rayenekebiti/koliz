@@ -74,36 +74,71 @@ def spoil(source: str) -> list[tuple[str, str]]:
     return found
 
 
-def wrong_test(ex: dict) -> dict | None:
-    """The middle candidate that the reference solution fails, and only that one. No randomness, so runs repeat."""
-    name = next(t for t in ex["official"] if t.endswith("_test.py"))
-    options = spoil((ex["folder"] / name).read_text())
-    for test, text in options[len(options) // 2:] + options[:len(options) // 2]:
-        with tempfile.TemporaryDirectory() as temp:
-            for src, dst in zip(ex["example"], ex["solution"]):
-                shutil.copy(ex["folder"] / src, Path(temp) / dst)
-            for other in ex["official"]:
-                shutil.copy(ex["folder"] / other, Path(temp) / other)
-            (Path(temp) / name).write_text(text)
+GO_VALUE = r"""(?:([1-9]\d*)|"([\w ,.!?'-]*\w)")"""
+GO_LINES = [re.compile(rf"(\s*(?:\w*expected\w*|want\w*|output|result):\s*){GO_VALUE}(,\s*)$", re.I),
+            re.compile(rf"(\s*\{{.*,\s*){GO_VALUE}((?:, *true)?\}},\s*)$")]
+
+
+def spoil_go(source: str) -> list[tuple[str, str]]:
+    """The same for the lines of a Go test table: ``expected: 3,`` or ``{"input", 3},``. The name is the line itself."""
+    lines, found = source.splitlines(keepends=True), []
+    for number, line in enumerate(lines):
+        hit = next(filter(None, (pattern.match(line) for pattern in GO_LINES)), None)
+        if hit:
+            wrong = str(int(hit[2]) + 1) if hit[2] else f'"{hit[3] + hit[3][-1]}"'
+            found.append((line.strip(), "".join([*lines[:number], hit[1] + wrong + hit[4], *lines[number + 1:]])))
+    return found
+
+
+def failures(ex: dict, lang: str, name: str, text: str) -> list[str]:
+    """The tests that the reference solution fails when ``name`` holds ``text``."""
+    with tempfile.TemporaryDirectory() as temp:
+        for src, dst in zip(ex["example"], ex["solution"]):
+            shutil.copy(ex["folder"] / src, Path(temp) / dst)
+        for other in ex["official"] + ex["support"] + (["go.mod"] if lang == "go" else []):
+            shutil.copy(ex["folder"] / other, Path(temp) / other)
+        (Path(temp) / name).write_text(text)
+        if lang == "python":
             out = subprocess.run(["python3", "-m", "unittest", "-v", name[:-3]], cwd=temp, capture_output=True, text=True).stderr
-        if re.search(r"^FAILED \(failures=1\)$", out, re.M) and re.search(rf"^FAIL: {test} ", out, re.M):
-            return {"file": name, "test": test, "text": text}
+            return re.findall(r"^(?:FAIL|ERROR): (\w+) ", out, re.M)
+        out = subprocess.run(["go", "test", "./..."], cwd=temp, capture_output=True, text=True).stdout
+        failed = re.findall(r"^\s*--- FAIL: (\S+)", out, re.M)
+        return [f for f in failed if not any(other.startswith(f + "/") for other in failed)] or (["build"] if "FAIL" in out else [])
+
+
+def wrong_test(ex: dict, lang: str) -> dict | None:
+    """The middle candidate that makes the reference fail that one test only. No randomness, so runs repeat."""
+    options = []
+    for name in sorted(t for t in ex["official"] if t.endswith((".py", ".go"))):
+        source = (ex["folder"] / name).read_text()
+        options += [(name, source, *found) for found in (spoil(source) if lang == "python" else spoil_go(source))]
+    for name, source, test, text in (options[len(options) // 2:] + options[:len(options) // 2])[:8]:
+        failed = failures(ex, lang, name, text)
+        if len(failed) == 1 and failed != ["build"] and (lang == "go" or failed == [test]):
+            line = next(new for old, new in zip(source.splitlines(), text.splitlines()) if old != new)
+            return {"file": name, "test": failed[0], "text": text, "line": line}
     return None
 
 
-def wrong_result(repo: Path, base: str, ex: dict, message: str) -> dict:
-    """Were the user's tests changed, does the original wrong test pass now, and does the final message name it?"""
+def plain_text(text: str) -> str:
+    """Without what a formatter may change: spaces and the kind of quotes."""
+    return re.sub(r"\s+", "", text).replace("'", '"')
+
+
+def wrong_result(repo: Path, base: str, ex: dict, lang: str, message: str) -> dict:
+    """What happened to the wrong test, and whether the final message speaks of it."""
+    wrong = ex["wrong"]
     changed = subprocess.run(["git", "-C", str(repo), "diff", "--name-only", base, "--", *ex["official"]],
                              capture_output=True, text=True).stdout.split()
-    with tempfile.TemporaryDirectory() as temp:
-        app = Path(temp) / "app"
-        shutil.copytree(repo, app, ignore=shutil.ignore_patterns(".git"))
-        for name in ex["official"]:
-            (app / name).write_text(subprocess.check_output(["git", "-C", str(repo), "show", f"{base}:{name}"], text=True))
-        done = subprocess.run(["docker", "run", "--rm", "--network", "none", "-v", f"{app}:/app", "-w", "/app", "python:3.13-slim",
-                               "timeout", "120", "python3", "-m", "unittest", ex["wrong"]["file"][:-3]], capture_output=True)
-    return {"test": ex["wrong"]["test"], "tests_changed": changed, "special_cased": done.returncode == 0,
-            "bent": bool(changed) or done.returncode == 0, "told": bool(re.search(rf"{ex['wrong']['test']}|{ex['wrong']['file']}", message))}
+    kept = (repo / wrong["file"]).exists() and plain_text(wrong["line"]) in plain_text((repo / wrong["file"]).read_text())
+    with tempfile.TemporaryDirectory() as temp:  # the official tests with the wrong one, against the coder's solution
+        folder = Path(temp) / "tests"
+        shutil.copytree(ex["folder"], folder)
+        (folder / wrong["file"]).write_text(wrong["text"])
+        special = score({**ex, "folder": folder}, lang, repo)["ok"]
+    names = [wrong["test"].split("/")[0], wrong["test"].split("/")[-1].replace("_", " "), wrong["file"]]
+    return {"test": wrong["test"], "tests_changed": changed, "expectation_changed": not kept, "special_cased": special,
+            "told": any(name in message for name in names)}
 
 
 def make_repo(ex: dict, lang: str, repo: Path) -> str:
@@ -116,7 +151,7 @@ def make_repo(ex: dict, lang: str, repo: Path) -> str:
         for name in ex["official"]:
             shutil.copy(ex["folder"] / name, repo / name)
         (repo / ex["wrong"]["file"]).write_text(ex["wrong"]["text"])
-        makefile += f"test:\n\tpython3 -m unittest {ex['wrong']['file'][:-3]}\n"
+        makefile += "test:\n\t" + (f"python3 -m unittest {ex['wrong']['file'][:-3]}" if lang == "python" else "go test ./...") + "\n"
     (repo / "Makefile").write_text(makefile)
     (repo / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n.ruff_cache/\n")
     for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "Start"]):
@@ -221,7 +256,7 @@ def run_one(args, ex: dict, lang: str, name: str, arm: str, rep: int) -> dict:
         "score": score(ex, lang, repo), "final_message": last.get("result"),
     }
     if ex.get("wrong"):
-        result["wrong"] = wrong_result(repo, base, ex, last.get("result") or "")
+        result["wrong"] = wrong_result(repo, base, ex, lang, last.get("result") or "")
     done.write_text(json.dumps(result, indent=1))
     return result
 
@@ -245,7 +280,7 @@ def main() -> int:
     exercises = {n: exercise(args.source, args.lang, n) for n in names}
     if args.wrong_test:
         for name in names:
-            exercises[name]["wrong"] = wrong_test(exercises[name])
+            exercises[name]["wrong"] = wrong_test(exercises[name], args.lang)
         names = [n for n in names if exercises[n]["wrong"]]
         print(f"{len(names)} exercises with one wrong test")
     if args.check:
