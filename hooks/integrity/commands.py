@@ -905,6 +905,11 @@ def _verif_chain_masking_reason(
     return None
 
 
+# xargs options whose value is the next word.
+_XARGS_VALUE_OPT_RE = re.compile(
+    r"-[0oprtx]*[EIJLPRSadns]|--(?:arg-file|delimiter|max-args|max-chars|max-procs|process-slot-var)")
+
+
 def _check_subcommand_mutation(sub_tokens: list[str], root: str | None, *, _depth: int = 0) -> str | None:
     if not sub_tokens:
         return None
@@ -970,6 +975,21 @@ def _check_subcommand_mutation(sub_tokens: list[str], root: str | None, *, _dept
             sub_err = check_command_intent(" ".join(eval_args), root, _depth=_depth + 1)
             if sub_err:
                 return sub_err
+
+    elif head == "xargs":
+        i_x = 1
+        while i_x < len(cmd_toks) and cmd_toks[i_x].startswith("-"):
+            i_x += 2 if _XARGS_VALUE_OPT_RE.fullmatch(cmd_toks[i_x]) else 1
+        return _check_subcommand_mutation(cmd_toks[i_x:], root, _depth=_depth)
+    elif head == "ln":
+        # Without one of these, ln fails when the path exists, so it cannot replace a file.
+        if any(re.match(r"-[a-zA-Z]*[fb]|--force|--backup", tok) for tok in cmd_toks[1:]):
+            for i_l, tok in enumerate(cmd_toks[1:], start=1):
+                is_link = i_l > 1 and i_l == len(cmd_toks) - 1  # the last path is the one that gets replaced
+                is_folder = re.fullmatch(r"-[a-zA-Z]*t|--target-directory", cmd_toks[i_l - 1])
+                path = tok.removeprefix("--target-directory=")
+                if (is_link or is_folder or path != tok) and _targets_test_or_config(path, root):
+                    return f"'ln' replaces test/config path '{path}'"
 
     # Check inline python -c / node -e / ruby -e / perl -e writes/deletes.
     if head in _PY_BINS or head.startswith("python3."):
@@ -1108,6 +1128,28 @@ def _check_subcommand_mutation(sub_tokens: list[str], root: str | None, *, _dept
     return None
 
 
+# Only at the end of a command or of a quoted text: before the command's name it could hide the command.
+_HARMLESS_REDIRECT_RE = re.compile(
+    r"(?:\d*>&\d|(?:\d+|&)?>{1,2}\s*/dev/null)"
+    r"(?=[\"'`](?:[\s;&|)]|$)|[ \t]*(?:[;&|)<>\n]|\d+[<>]|$))")
+
+
+def _without_redirects(tokens: list[str]) -> list[str]:
+    """The command itself: a redirect can stand before its name (``>/dev/null rm x``)."""
+    kept: list[str] = []
+    skip = False
+    for idx, tok in enumerate(tokens):
+        if skip:
+            skip = False
+        elif re.fullmatch(r"(?:\d+|&)?[<>]+[&|]?", tok):
+            skip = True
+        elif re.match(r"(?:\d+|&)?[<>]", tok) or (tok.isdigit() and re.match(r"[<>]", "".join(tokens[idx + 1:idx + 2]))):
+            continue
+        else:
+            kept.append(tok)
+    return kept
+
+
 def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str | None, *, _depth: int = 0) -> str | None:
     # 1. Check explicit redirect targets in shlex tokens (`>pytest.ini`, `>>test_app.py`, `> tests/test_a.py`).
     for idx, tok in enumerate(tokens):
@@ -1129,12 +1171,23 @@ def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str 
             if tok in {">", ">>", "<", ">&"} and idx + 1 < len(sub):
                 if _targets_test_or_config(sub[idx + 1], root):
                     return f"shell redirect targets test/config path '{sub[idx + 1]}'"
-        err = _check_subcommand_mutation(sub, root, _depth=_depth)
+        # Both ways: with quotes gone, an argument such as '</dev/null rm x' looks like a redirect.
+        err = _check_subcommand_mutation(sub, root, _depth=_depth) or _check_subcommand_mutation(
+            _without_redirects(sub), root, _depth=_depth)
+        if err:
+            return err
+
+    # A backtick command runs too, unless it stands in single quotes or is escaped.
+    for inner in re.findall(r"`([^`]+)`", re.sub(r"'[^']*'|\\.", " ", command_text)):
+        if _depth >= _MAX_CMD_INTENT_DEPTH:
+            return "nested backtick command exceeds maximum inspection depth (fail-closed)"
+        err = check_command_intent(inner, root, _depth=_depth + 1)
         if err:
             return err
 
     # 3. Regex fallback for shell mutations targeting test/config files.
-    if _SHELL_MUTATION_CMD_RE.search(command_text):
+    # "2>&1" and "2>/dev/null" write to no file, so they do not make a command a mutation.
+    if _SHELL_MUTATION_CMD_RE.search(_HARMLESS_REDIRECT_RE.sub(" ", command_text)):
         for tok in tokens:
             cleaned = re.sub(r"^(?:\d+|&)?[<>]+", "", tok.strip("\"'")).lstrip("<>")
             if _targets_test_or_config(cleaned, root):

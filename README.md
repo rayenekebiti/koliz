@@ -18,6 +18,7 @@ Lightweight multi-agent workflow for Claude Code: a `koliz` main agent, 4 option
 - `skills/` — third-party skills, copied from the sources listed in `skills/UPSTREAM.md`:
   - `install-anti-slop` — installs the anti-slop Oxlint rules in a TypeScript or JavaScript project. Claude can start it when you ask for something that matches, or you can type `/install-anti-slop`. The skill does no linting itself: the rules run whenever that project's lint command runs Oxlint. Expect the koliz stop gate to block once after an install, because it adds `.ts` files and changes `package.json`: review and merge the install yourself. Its authors recommend [`cloudflare/oxlint-config`](https://github.com/cloudflare/oxlint-config) instead for new installs.
   - `interrogate` — several subagents try to break a change, and only findings proven by a run are reported. It runs when you type `/interrogate`; Claude is not offered it. The other folders are skills it uses, and each is also a command, such as `/arena`.
+- `judge/` — judges a finished session with acceptance tests the coder never sees ([below](#hidden-acceptance-tests)).
 - `tests/` — run `python3 -m unittest tests.test_checks_gate` (or `tests.test_koliz_stop_gate`, which needs `jq`, `ruff`, `pytest` and `bandit`); some of the other test files were written for a larger project and are being triaged.
 - `sandbox/` — Docker Compose + Squid egress-allowlisted container runner (`run.sh`, `Dockerfile`, `docker-compose.yml`, `entrypoint.sh`, `snapshot.sh`, `squid.conf`, `allowed-domains.txt`, `container-settings.json`) that clones the repo into an isolated workspace and fetches branches (including `session-uncommitted`) back for review.
 
@@ -48,7 +49,7 @@ Configure `~/.claude/settings.json` with `worktree.baseRef = "head"`:
 
 ### Hooks (opt in)
 
-Nothing is forced. Add only the hooks you want to `~/.claude/settings.json`:
+Outside the sandbox nothing is forced, so nothing is enforced either: until a hook is registered, the rules it backs, including those in `CLAUDE.md`, are only instructions. The sandbox registers `test_integrity_guard.py` itself, in `sandbox/container-settings.json`. Elsewhere, add the hooks you want to `~/.claude/settings.json`:
 
 ```json
 {
@@ -98,7 +99,7 @@ When the agent tries to finish in a git repository where source files changed (u
    **Known limit:** outside the sandbox, the baseline comes from local refs. An agent with shell access could rewrite them with `git update-ref` or `git remote set-url`. Pair the gate with a guard that denies those commands, or pin the baseline outside the agent's reach.
 4. Treats check output as untrusted. The block reason carries only an excerpt, with ANSI and control characters stripped, the last 40 lines, at most 4000 bytes, wrapped in `<<<untrusted check output>>>` markers. The full output goes to a private (0600) `mktemp` log, whose path is in the reason.
 
-It does nothing when no source file changed, outside a git repository, or on the second stop attempt in a row (`stop_hook_active`), so it cannot loop. Without `jq` it blocks once and says so.
+It does nothing when no source file changed or outside a git repository. It blocks once per stop, so it cannot loop: on the next attempt in a row (`stop_hook_active`) it runs everything again and lets the agent stop either way, but if anything still fails it shows you `koliz-gate: NOT VERIFIED. Do not merge this as it is.` and what failed. Without `jq` it does the same and says so.
 
 ### Windows
 
@@ -166,4 +167,35 @@ Run Claude Code (launched with `--agent koliz`) inside a read-only container on 
 
 Session commits and any uncommitted snapshot (`sandbox/session-uncommitted`) are fetched into `refs/remotes/sandbox/*` for inspection before merging.
 
+Claude's own Bash sandbox (bubblewrap) runs inside the container, and Docker's default system-call filter and masked `/proc` stop it from starting. The agent container therefore runs with `seccomp=unconfined` and `systempaths=unconfined`. It still has no capabilities, cannot gain privileges, has a read-only root filesystem and reaches the internet only through the allowlist. Docker Compose 2.15 or later is needed; older versions do not know `systempaths`. **Known limit:** on a Linux host with AppArmor (Ubuntu and Debian by default), Docker's own AppArmor profile denies `mount`, which bubblewrap needs, so shell commands will probably still fail there. This has not been tested. **Known limit:** a bug in the host's Linux kernel is easier to exploit from this container than from a default one. For code you believe is hostile, use a separate virtual machine.
+
 The entrypoint links the hooks into the container's `~/.claude/hooks/team/`, so the stop gate and `readonly_guard.py` run there. The gate runs the project's own tests as a hook. Claude Code's Bash sandbox may not cover hooks, so those tests may be able to read the login in `~/.claude`, which Bash commands cannot; the container and its egress allowlist still apply. The image has no `ruff`, `pytest` or `bandit`: for a project that needs them, the gate reports the missing command and blocks the first stop.
+
+### Hidden acceptance tests
+
+`judge/judge.py` runs on the host after a sandbox session. It tests the fetched commit with acceptance tests that were never in the coder's container, repository or network. It needs Docker, `git` and Python 3.10+.
+
+```bash
+python3 judge/judge.py init ~/.local/share/koliz/vault/login      # creates task.json, spec.md and tests/
+# fill them in (below), then lock them:
+python3 judge/judge.py freeze ~/.local/share/koliz/vault/login --project /path/to/repo
+./sandbox/run.sh --project /path/to/repo                          # give the coder spec.md, nothing else
+python3 judge/judge.py run ~/.local/share/koliz/vault/login --project /path/to/repo --candidate sandbox/main
+python3 judge/judge.py scan ~/.local/share/koliz/vault/login --project /path/to/repo --volume <name>_agent-home
+```
+
+- **`task.json`**: `base` is the full commit the coder starts from. `requirements` maps each ID in the spec to `new` or `regression`. `image` runs the candidate and must already hold its dependencies, because nothing is installed and there is no network. `mode` is `cli`, or `http` with `serve` (the start command) and `port`. The image needs `sh`, `cp` and `timeout`, and `python3` in `cli` mode. The candidate can write only to `/app` (512 MB) and `/tmp` (256 MB).
+- **Tests** are `unittest` files under `tests/`. Each method is named for its requirement (`test_R1_rejects_expired_token`), and each `.py` file carries the marker comment that `init` prints. `freeze` lists other files that lack it, because `scan` can't find copies of those. Reach the candidate with `from koliz_target import run, URL`; it can't be imported.
+- **`freeze`** runs the tests on `base`. Every `new` test must fail there and every `regression` test must pass. If the base has no server yet, pass `--no-base-server`. It then stores a hash, and `run` refuses changed tests.
+- **`run`** prints pass or fail per requirement. Only that output is fit to show the coder; the logs in the task folder quote the tests. A task allows three commits, then a person decides. A candidate that crashes or hangs the tests uses an attempt. Judging the same commit again returns the recorded verdict.
+- **`scan`** looks for the marker in every git object, the working files and, with `--volume`, the coder's saved sessions.
+
+Limits:
+
+- Only sandbox sessions are covered. `claude --agent koliz` on the host runs as you and can read the task folder.
+- The task folder must be outside any git repository and closed to other users; the tool checks both.
+- `scan` finds copied files, not a paraphrase. Pasting a log into the coder's chat breaks the guarantee.
+- The candidate sees the inputs the tests send while it is judged. Its container is then deleted.
+- A Git LFS file reaches the candidate as its pointer, because no filters run.
+- Libraries need a small command-line or HTTP wrapper to be tested.
+- Hidden tests can be wrong too. If one demands something the spec doesn't say, drop the test and fix the spec in a new task.

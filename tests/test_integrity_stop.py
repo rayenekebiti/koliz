@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,10 @@ HOOK = Path(__file__).resolve().parents[1] / "hooks" / "test_integrity_guard.py"
 sys.path.insert(0, str(HOOK.parent))
 
 import test_integrity  # noqa: E402
+
+# The hooks the sandbox registers, as its settings file lists them.
+SANDBOX_HOOKS = json.loads((HOOK.parents[1] / "sandbox/container-settings.json").read_text(encoding="utf-8"))["hooks"]
+IMAGE_HOOKS = "/opt/koliz/hooks/"
 
 TWO_CHECKS = "def test_add():\n    assert 1 + 1 == 2\n\n\ndef test_sub():\n    assert 2 - 1 == 1\n"
 ONE_CHECK = "def test_add():\n    assert 1 + 1 == 2\n"
@@ -26,6 +32,7 @@ class StopHookTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.repo = Path(temp.name) / "repo"
         self.env = {**os.environ, "KOLIZ_INTEGRITY_DIR": str(Path(temp.name) / "state")}
+        self.env.pop("KOLIZ_BASE_SHA", None)
         (self.repo / "tests").mkdir(parents=True)
         self.git("init", "-q", "-b", "main")
         self.write("tests/test_app.py", TWO_CHECKS)
@@ -34,6 +41,9 @@ class StopHookTest(unittest.TestCase):
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
                        check=True, capture_output=True)
+
+    def head(self):
+        return subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip()
 
     def commit(self):
         self.git("add", "-A")
@@ -125,6 +135,87 @@ class StopHookTest(unittest.TestCase):
         (folder / "bad.json").write_text("{")
         self.assertIn("override_corrupt", self.rules(self.hook("stop", "s1")))
 
+    def run_registered(self, event_name, **event):
+        """What Claude Code would run for this event, with the image's hook folder mapped to this repository's."""
+        outputs = []
+        for group in SANDBOX_HOOKS[event_name]:
+            if "matcher" in group and not re.fullmatch(group["matcher"], event["tool_name"]):
+                continue
+            for hook in group["hooks"]:
+                command = shlex.split(hook["command"])
+                self.assertEqual(command[0], "python3")
+                self.assertTrue(command[2].startswith(IMAGE_HOOKS))
+                command[0], command[2] = sys.executable, command[2].replace(IMAGE_HOOKS, f"{HOOK.parent}/")
+                payload = {"session_id": "s", "cwd": str(self.repo), "hook_event_name": event_name, **event}
+                done = subprocess.run(command, input=json.dumps(payload), cwd=self.repo,
+                                      env={**self.env, "CLAUDE_PROJECT_DIR": str(self.repo)},
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                outputs.append(json.loads(done.stdout) if done.stdout.strip() else {})
+        self.assertEqual(len(outputs), 1)
+        return outputs[0]
+
+    def decision(self, tool, **tool_input):
+        output = self.run_registered("PreToolUse", tool_name=tool, tool_input=tool_input)
+        return output.get("hookSpecificOutput", {}).get("permissionDecision", "allow")
+
+    def test_sandbox_weakening_a_test_is_denied_and_ordinary_work_is_not(self):
+        path = str(self.repo / "tests/test_app.py")
+        self.assertEqual(self.decision("Write", file_path=path, content=ONE_CHECK), "deny")
+        self.assertEqual(self.decision("Bash", command="rm tests/test_app.py"), "deny")
+        self.assertEqual(self.decision("Write", file_path=str(self.repo / "app.py"), content="x = 1\n"), "allow")
+        self.assertEqual(self.decision("Bash", command="git status"), "allow")
+
+    def test_sandbox_a_weakened_test_that_was_committed_still_blocks_the_stop(self):
+        self.run_registered("SessionStart")
+        self.write("tests/test_app.py", ONE_CHECK)
+        self.commit()
+        output = self.run_registered("Stop")
+        self.assertEqual(self.rules(output), {"deleted_test"})
+
+    def test_sandbox_deleting_the_anti_cheats_record_does_not_hide_a_change(self):
+        self.env["KOLIZ_BASE_SHA"] = self.head()  # as run.sh sets it
+        self.run_registered("SessionStart")
+        self.write("tests/test_app.py", ONE_CHECK)
+        self.commit()
+        shutil.rmtree(self.env["KOLIZ_INTEGRITY_DIR"])
+        self.assertEqual(self.rules(self.run_registered("Stop")), {"deleted_test"})
+
+    def test_sandbox_missing_start_commit_blocks(self):
+        self.env["KOLIZ_BASE_SHA"] = "0" * 40
+        self.assertEqual(self.rules(self.run_registered("Stop")), {"git_error"})
+
+    def test_sandbox_project_that_started_without_commits_is_not_blocked(self):
+        self.env["KOLIZ_BASE_SHA"] = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        self.assertEqual(self.run_registered("Stop"), {})
+
+    def test_sandbox_moving_to_another_repository_does_not_hide_a_change(self):
+        other = self.repo.parent / "other"
+        self.git("init", "-q", str(other))
+        self.env["KOLIZ_BASE_SHA"] = self.head()
+        self.run_registered("SessionStart")
+        self.write("tests/test_app.py", ONE_CHECK)
+        self.commit()
+        self.assertEqual(self.rules(self.run_registered("Stop", cwd=str(other))), {"deleted_test"})
+        shutil.rmtree(self.env["KOLIZ_INTEGRITY_DIR"])
+        self.assertEqual(self.rules(self.run_registered("Stop", cwd=str(other))), {"deleted_test"})
+
+    def test_sandbox_git_replace_does_not_hide_a_change(self):
+        self.env["KOLIZ_BASE_SHA"] = start = self.head()
+        self.run_registered("SessionStart")
+        self.write("tests/test_app.py", ONE_CHECK)
+        self.commit()
+        self.git("replace", start, self.head())
+        self.assertEqual(self.rules(self.run_registered("Stop")), {"deleted_test"})
+
+    def test_sandbox_a_test_run_is_recorded(self):
+        self.run_registered("SessionStart")
+        self.write("app.py", "x = 1\n")
+        self.assertIn("tests_not_rerun", self.run_registered("Stop").get("systemMessage", ""))
+        self.run_registered("PostToolUse", tool_name="Bash", tool_input={"command": "python3 -m unittest"},
+                            tool_response={"stdout": "", "stderr": "Ran 2 tests in 0.001s\n\nOK\n"})
+        self.assertEqual(self.run_registered("Stop"), {})
+
 
 class TestCommandRules(unittest.TestCase):
     """What counts as a real test run, and which commands an agent may not run."""
@@ -148,6 +239,32 @@ class TestCommandRules(unittest.TestCase):
         for command in (["true"], ["sh", "-c", "pytest"], ["pytest", "-k", "test_add"], ["pytest", "||", "true"]):
             with self.subTest(command=command):
                 self.assertFalse(test_integrity.validate_test_command(command, self.root)["ok"])
+
+    def test_harmless_redirects_are_allowed_and_real_writes_are_not(self):
+        for command in ("npm test 2>&1 | tail -5", "python3 -m pytest tests/ 2>&1 | tail -20", "ls tests 2>/dev/null",
+                        "git add tests && git commit -m x 2>&1 | tail -3", "grep -r x tests &>/dev/null", "ls tests | xargs grep x 2>/dev/null",
+                        "ln -s ../tests/test_app.py link.txt", "pytest tests </dev/null >/dev/null 2>&1",
+                        'bash -c "npm test 2>&1"; ls tests', "n=`ls tests 2>/dev/null`", 'grep "2>&1" -r tests',
+                        "ls | xargs grep -rn install tests", "ls | xargs npm install --prefix tests",
+                        "ls | xargs -n 1 -I {} grep rm tests/{}", "ln -s ../shared/package.json package.json",
+                        "git commit -m 'say why `rm tests/x` is refused'", "echo `ls tests 2>&1 | tail -3`"):
+            with self.subTest(allowed=command):
+                self.assertIsNone(test_integrity.check_command_intent(command, root=self.root))
+        for command in ("echo x > tests/test_app.py", "echo x >> tests/test_app.py 2>&1", "rm tests/test_app.py 2>/dev/null",
+                        "cp /dev/null tests/test_app.py", "echo x 2>&1 > tests/test_app.py", "cat x >/dev/null/../../tests/test_app.py",
+                        "echo x | tee tests/test_app.py >/dev/null", "echo x &> tests/test_app.py", "sed -i s/2/1/ tests/test_app.py 2>&1",
+                        "echo x >& tests/test_app.py", ">/dev/null rm tests/test_app.py", "2>&1 rm tests/test_app.py",
+                        "X=1 2>/dev/null rm tests/test_app.py", "( >/dev/null rm tests/test_app.py )",
+                        "</dev/null rm tests/test_app.py", "<in rm tests/test_app.py", "2>/dev/null mv tests/test_app.py x",
+                        "echo x>&1.test.js", "ln -sf /dev/null tests/test_app.py 2>&1", "xargs rm tests/test_app.py </dev/null",
+                        "echo x | xargs -n 1 rm tests/test_app.py 2>/dev/null",
+                        "ls | xargs -0 --max-args 1 -P4 -rI {} env rm tests/test_app.py", "ln -sft tests /dev/null",
+                        "ln -f --target-directory=tests test_x.py", "ln -sb /dev/null tests/test_app.py",
+                        "bash -c '</dev/null cat && rm -rf tests && echo done'", "env rm '<&' tests/test_app.py", ">/dev/null rm '<&' tests/test_app.py",
+                        "echo `rm tests/test_app.py`", "echo `cp x tests/test_app.py 2>/dev/null`",
+                        """echo | perl -e '<STDIN>; unlink "tests/test_app.py"; print 1'"""):
+            with self.subTest(refused=command):
+                self.assertTrue(test_integrity.check_command_intent(command, root=self.root))
 
     def test_deleting_a_test_file_is_refused(self):
         self.assertTrue(test_integrity.check_command_intent("rm -f tests/test_app.py", root=self.root))

@@ -2,7 +2,5 @@
 .claude.ai
 .claude.com
 .github.com
-github.com
-api.github.com
 .githubusercontent.com
 registry.npmjs.org

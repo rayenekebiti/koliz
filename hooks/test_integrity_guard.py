@@ -263,13 +263,23 @@ def handle_posttool(event: dict) -> None:
         return
 
 
+# What run.sh passes for a repository without commits. It had no tests that could be weakened.
+_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
 def evaluate_stop(event: dict) -> dict | None:
     """Check the session's whole diff. Returns the hook output to print, or ``None`` for silence."""
     session_id, cwd = event.get("session_id"), _event_cwd(event)
     if not (isinstance(session_id, str) and session_id and cwd):
         return None
     ti = _load_test_integrity()
+    start = os.environ.get("KOLIZ_BASE_SHA")  # set only in the sandbox: the commit the session started from
+    if start:
+        # Judge the project, wherever the agent has moved to.
+        cwd = os.environ.get("CLAUDE_PROJECT_DIR") or cwd
     base = ti.resolve_subagent_base("session:" + session_id, cwd)
+    if not base and start != _EMPTY_TREE:
+        base = start or None  # our own record is gone; a commit that does not exist blocks as an error
     try:
         report = ti.check_diff(cwd, base_sha=base)
     except ti.TestIntegrityError:
@@ -327,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         handle_posttool(event)
         return 0
     if mode == "stop":
+        os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"  # "git replace" could swap the start commit
         out = evaluate_stop(event)
         if out:
             print(json.dumps(out))
