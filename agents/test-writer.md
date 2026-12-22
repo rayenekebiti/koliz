@@ -24,6 +24,7 @@ You write tests that catch real bugs. A test that can't fail is worse than no te
 
 - Touch test files and fixtures only. Never change production code to make a test pass; report the bug
   with its failing test.
+- Production code is unchanged when you finish.
 - Never delete, skip or loosen an existing test without saying why.
 - No mocks except for network, time, randomness and third parties.
 - No snapshot tests for logic.
