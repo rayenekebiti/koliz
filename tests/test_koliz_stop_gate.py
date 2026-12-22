@@ -357,7 +357,9 @@ class PhaseTwoIntegration(unittest.TestCase):
         add_change(root)
         for n in range(1500):
             write(root, f"{'d' * 120}{n}/conftest.py", "")
-        self.assertIn("check definitions differ", gate(root))
+        reason = gate(root)
+        self.assertIn("check definitions differ", reason)
+        self.assertIn("merge the change into the default branch", reason[-900:])
 
     def test_second_stop_is_silent_once_everything_passes(self):
         root = make_repo({"Makefile": makefile()})

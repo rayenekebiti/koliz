@@ -263,15 +263,8 @@ def handle_posttool(event: dict) -> None:
         return
 
 
-def _sandbox_base(cwd: str) -> str | None:
-    """The commit the sandbox session started from, if this repository has it. Used when our own record is gone."""
-    import subprocess  # only here: this file also runs before every tool call, where start-up time counts
-
-    sha = os.environ.get("KOLIZ_BASE_SHA", "")
-    if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
-        return None
-    found = subprocess.run(["git", "-C", cwd, "cat-file", "-t", sha], capture_output=True, text=True, check=False)
-    return sha if found.stdout.strip() == "commit" else None  # run.sh passes the empty tree without commits
+# What run.sh passes for a repository without commits. It had no tests that could be weakened.
+_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 def evaluate_stop(event: dict) -> dict | None:
@@ -280,7 +273,13 @@ def evaluate_stop(event: dict) -> dict | None:
     if not (isinstance(session_id, str) and session_id and cwd):
         return None
     ti = _load_test_integrity()
-    base = ti.resolve_subagent_base("session:" + session_id, cwd) or _sandbox_base(cwd)
+    start = os.environ.get("KOLIZ_BASE_SHA")  # set only in the sandbox: the commit the session started from
+    if start:
+        # Judge the project, wherever the agent has moved to.
+        cwd = os.environ.get("CLAUDE_PROJECT_DIR") or cwd
+    base = ti.resolve_subagent_base("session:" + session_id, cwd)
+    if not base and start != _EMPTY_TREE:
+        base = start or None  # our own record is gone; a commit that does not exist blocks as an error
     try:
         report = ti.check_diff(cwd, base_sha=base)
     except ti.TestIntegrityError:
@@ -338,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         handle_posttool(event)
         return 0
     if mode == "stop":
+        os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"  # "git replace" could swap the start commit
         out = evaluate_stop(event)
         if out:
             print(json.dumps(out))

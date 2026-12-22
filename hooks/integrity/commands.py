@@ -905,10 +905,9 @@ def _verif_chain_masking_reason(
     return None
 
 
-_XARGS_RUNS: frozenset[str] = frozenset({
-    "rm", "mv", "cp", "ln", "truncate", "shred", "unlink", "dd", "install", "tee", "sed", "perl", "ruby", "git",
-    "sh", "bash", "dash", "zsh", "ksh", "env", "sudo", "python", "python3", "node",
-})
+# xargs options whose value is the next word.
+_XARGS_VALUE_OPT_RE = re.compile(
+    r"-[0oprtx]*[EIJLPRSadns]|--(?:arg-file|delimiter|max-args|max-chars|max-procs|process-slot-var)")
 
 
 def _check_subcommand_mutation(sub_tokens: list[str], root: str | None, *, _depth: int = 0) -> str | None:
@@ -978,14 +977,19 @@ def _check_subcommand_mutation(sub_tokens: list[str], root: str | None, *, _dept
                 return sub_err
 
     elif head == "xargs":
-        for i_x, tok in enumerate(cmd_toks[1:], start=1):
-            if tok.rsplit("/", 1)[-1] in _XARGS_RUNS:
-                return _check_subcommand_mutation(cmd_toks[i_x:], root, _depth=_depth)
+        i_x = 1
+        while i_x < len(cmd_toks) and cmd_toks[i_x].startswith("-"):
+            i_x += 2 if _XARGS_VALUE_OPT_RE.fullmatch(cmd_toks[i_x]) else 1
+        return _check_subcommand_mutation(cmd_toks[i_x:], root, _depth=_depth)
     elif head == "ln":
-        for i_l, tok in enumerate(cmd_toks[1:], start=1):
-            is_link = i_l > 1 and i_l == len(cmd_toks) - 1  # the last path is the one that gets replaced
-            if (is_link or cmd_toks[i_l - 1] in {"-t", "--target-directory"}) and _targets_test_or_config(tok, root):
-                return f"'ln' replaces test/config path '{tok}'"
+        # Without one of these, ln fails when the path exists, so it cannot replace a file.
+        if any(re.match(r"-[a-zA-Z]*[fb]|--force|--backup", tok) for tok in cmd_toks[1:]):
+            for i_l, tok in enumerate(cmd_toks[1:], start=1):
+                is_link = i_l > 1 and i_l == len(cmd_toks) - 1  # the last path is the one that gets replaced
+                is_folder = re.fullmatch(r"-[a-zA-Z]*t|--target-directory", cmd_toks[i_l - 1])
+                path = tok.removeprefix("--target-directory=")
+                if (is_link or is_folder or path != tok) and _targets_test_or_config(path, root):
+                    return f"'ln' replaces test/config path '{path}'"
 
     # Check inline python -c / node -e / ruby -e / perl -e writes/deletes.
     if head in _PY_BINS or head.startswith("python3."):
@@ -1124,7 +1128,10 @@ def _check_subcommand_mutation(sub_tokens: list[str], root: str | None, *, _dept
     return None
 
 
-_HARMLESS_REDIRECT_RE = re.compile(r"(?:\d*>&\d|(?:\d+|&)?>{1,2}\s*/dev/null)(?=[\s;&|)]|$)")
+# Only at the end of a command or of a quoted text: before the command's name it could hide the command.
+_HARMLESS_REDIRECT_RE = re.compile(
+    r"(?:\d*>&\d|(?:\d+|&)?>{1,2}\s*/dev/null)"
+    r"(?=[\"'`](?:[\s;&|)]|$)|[ \t]*(?:[;&|)<>\n]|\d+[<>]|$))")
 
 
 def _without_redirects(tokens: list[str]) -> list[str]:
@@ -1164,7 +1171,17 @@ def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str 
             if tok in {">", ">>", "<", ">&"} and idx + 1 < len(sub):
                 if _targets_test_or_config(sub[idx + 1], root):
                     return f"shell redirect targets test/config path '{sub[idx + 1]}'"
-        err = _check_subcommand_mutation(_without_redirects(sub), root, _depth=_depth)
+        # Both ways: with quotes gone, an argument such as '</dev/null rm x' looks like a redirect.
+        err = _check_subcommand_mutation(sub, root, _depth=_depth) or _check_subcommand_mutation(
+            _without_redirects(sub), root, _depth=_depth)
+        if err:
+            return err
+
+    # A backtick command runs too, unless it stands in single quotes or is escaped.
+    for inner in re.findall(r"`([^`]+)`", re.sub(r"'[^']*'|\\.", " ", command_text)):
+        if _depth >= _MAX_CMD_INTENT_DEPTH:
+            return "nested backtick command exceeds maximum inspection depth (fail-closed)"
+        err = check_command_intent(inner, root, _depth=_depth + 1)
         if err:
             return err
 

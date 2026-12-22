@@ -29,7 +29,9 @@ block() {
     printf '%s' "$why" | jq -Rs '{systemMessage:("koliz-gate: NOT VERIFIED. Do not merge this as it is. " + .)}'
   else
     # On stdin: a long list of files does not fit in an argument, and jq would then print nothing.
-    printf '%s' "${1:0:60000}" | jq -Rs '{decision:"block",reason:.}'
+    why=$1
+    [ "${#why}" -le 60000 ] || why="${why:0:59000} [...] ${why: -900}" # the end says what to do
+    printf '%s' "$why" | jq -Rs '{decision:"block",reason:.}'
   fi
   exit 0
 }
