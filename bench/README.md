@@ -27,6 +27,13 @@ python3 bench/report.py ../results
 
 It needs root (each run gets its own mount namespace), Docker and a logged-in `claude`. For `--lang go`, build `bench/go.Dockerfile` as `koliz-bench-go` and fill `../tools/gocache` with `GOCACHE=../tools/gocache go build std`; otherwise every run compiles Go's standard library again.
 
+## Third side: one sentence
+
+Added while the Go runs were going, before any result of this side existed, because of a fair objection: if plain Claude Code protects tests as well, that part of koliz is useless. The arm `sentence` is plain Claude Code with only koliz's rule about tests in its `CLAUDE.md`: no agent, no hooks.
+
+- If `sentence` rewrites expected values about as rarely as koliz (the 95% interval of the difference includes zero), then the rule does the work, and koliz's hooks get no credit for it.
+- koliz's hooks earn credit only if koliz does better than `sentence`, with an interval that excludes zero.
+
 ## Known limits
 
 - The exercises and their solutions are public, so the model may remember them. Both sides have the same advantage.
