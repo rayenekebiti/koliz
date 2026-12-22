@@ -431,6 +431,37 @@ class EntrypointTest(unittest.TestCase):
                 self.assertEqual(left.resolve(), ROOT / "hooks")
                 self.assertTrue(os.access(left / "koliz_stop_gate.sh", os.X_OK))
 
+    def test_squid_accepts_the_allowlist(self):
+        """Squid 6 refuses to start when one entry covers another, and the container then has no internet at all."""
+        domains = (ROOT / "sandbox/allowed-domains.txt").read_text().split()
+        self.assertIn(".anthropic.com", domains)
+        for wide in (d for d in domains if d.startswith(".")):
+            for other in domains:
+                if other != wide:
+                    self.assertFalse(("." + other.lstrip(".")).endswith(wide), f"{wide} already covers {other}")
+        self.assertEqual(len(domains), len(set(domains)))
+
+    def agent_security_options(self):
+        agent = (ROOT / "sandbox/docker-compose.yml").read_text().split("\n  agent:\n")[1]
+        block = re.search(r"\n    security_opt:\n((?:      .*\n)+)", agent)[1]
+        return re.findall(r"^      - (\S+)$", block, re.M)
+
+    def test_container_lets_claudes_own_sandbox_start(self):
+        self.assertEqual(self.agent_security_options(),
+                         ["no-new-privileges:true", "seccomp=unconfined", "systempaths=unconfined"])
+
+    def test_bubblewrap_runs_with_the_containers_security_options(self):
+        """Set KOLIZ_SANDBOX_IMAGE to a built agent image to run this."""
+        image = os.environ.get("KOLIZ_SANDBOX_IMAGE")
+        if not image:
+            self.skipTest("KOLIZ_SANDBOX_IMAGE is not set")
+        options = [part for option in self.agent_security_options() for part in ("--security-opt", option)]
+        result = subprocess.run(
+            ["docker", "run", "--rm", "--read-only", "--network", "none", "--cap-drop", "ALL", *options,
+             "--entrypoint", "bwrap", image, "--unshare-all", "--ro-bind", "/", "/", "--proc", "/proc", "echo", "works"],
+            capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual((result.returncode, result.stdout), (0, "works\n"), result.stderr)
+
     def test_settings_have_the_values_claude_code_accepts(self):
         settings = json.loads((ROOT / "sandbox/container-settings.json").read_text())
         # Claude Code rejects the whole file, hooks included, over one invalid value.

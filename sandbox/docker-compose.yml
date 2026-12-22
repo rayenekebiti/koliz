@@ -71,6 +71,11 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+      # Claude's own sandbox (bubblewrap) runs every shell command in new namespaces with a fresh /proc.
+      # Docker's default system-call filter and its masked /proc both refuse that, and then no command runs.
+      # The price: the host's kernel is more exposed to code in this container.
+      - seccomp=unconfined
+      - systempaths=unconfined
     pids_limit: 512
     mem_limit: 4g
     cpus: 2
