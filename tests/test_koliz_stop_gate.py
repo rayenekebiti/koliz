@@ -951,6 +951,58 @@ class CommittedWorkIntegration(unittest.TestCase):
         git(root, "checkout", "-q", "feature")
         self.assertIsNone(gate(root))
 
+    def session(self, **files):
+        """A repo with untested source committed after the session start, and the gate's environment."""
+        root = make_repo({"Makefile": makefile(), "src/app.py": "x = 0\n", **files})
+        env = {"KOLIZ_BASE_SHA": head(root)}
+        write(root, "src/app.py", "x = 1\n")
+        return root, env
+
+    def test_git_replace_cannot_swap_the_baseline(self):
+        root, env = self.session()
+        commit_all(root)
+        git(root, "replace", env["KOLIZ_BASE_SHA"], "HEAD")
+        self.assertEqual(missing_categories(gate(root, env=env)), set(CATEGORIES))
+
+    def test_leaving_the_project_folder_does_not_skip_the_gate(self):
+        root, env = self.session()
+        for cwd in ("/", "/no/such/folder"):
+            reason = gate(root, {"cwd": cwd}, env={**env, "CLAUDE_PROJECT_DIR": root})
+            self.assertEqual(missing_categories(reason), set(CATEGORIES))
+
+    def test_unreadable_repository_blocks(self):
+        root, env = self.session()
+        write(root, ".git/index", "junk")
+        self.assertIn("git status failed", gate(root, env=env))
+        git(root, "config", "core.repositoryformatversion", "9")
+        self.assertIn("not a git work tree", gate(root, env=env))
+
+    def test_edits_hidden_from_git_status_block(self):
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag=flag):
+                root, env = self.session()
+                git(root, "update-index", flag, "src/app.py")
+                self.assertIn("hides changes to: src/app.py", gate(root, env=env))
+
+    def test_sparse_checkout_is_not_a_hidden_edit(self):
+        root = make_repo({"a/x.txt": "", "b/y.txt": ""})
+        git(root, "sparse-checkout", "set", "a")
+        self.assertIsNone(gate(root))
+
+    def test_deleted_tests_do_not_count_as_written(self):
+        root, env = self.session(**{f"tests/{c}/test_{c}.py": "" for c in CATEGORIES})
+        git(root, "rm", "-rq", "tests")
+        self.assertEqual(missing_categories(gate(root, env=env)), set(CATEGORIES))
+        commit_all(root)
+        self.assertEqual(missing_categories(gate(root, env=env)), set(CATEGORIES))
+
+    def test_empty_tree_baseline_covers_a_repository_that_had_no_commits(self):
+        root = make_repo()
+        write(root, "src/app.py", "x = 1\n")
+        commit_all(root)
+        reason = gate(root, env={"KOLIZ_BASE_SHA": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"})
+        self.assertEqual(missing_categories(reason), set(CATEGORIES))
+
     def test_without_jq_the_stop_is_blocked_once(self):
         root = make_repo()
         tools = tempfile.mkdtemp()

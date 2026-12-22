@@ -3,6 +3,8 @@
 # (1) code changed => tests of every kind must be changed too
 # (2) run lint, unit, integration, system, functional, security; block on any failure.
 set -u
+# "git replace" could otherwise swap the trusted baseline for a commit of the agent's own.
+export GIT_NO_REPLACE_OBJECTS=1
 input=$(cat)
 # Without jq the gate can neither read its input nor report, so say so instead of
 # letting every stop through.
@@ -13,16 +15,26 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 [ "$(printf '%s' "$input" | jq -r '.stop_hook_active // false')" = "true" ] && exit 0
 dir=$(printf '%s' "$input" | jq -r '.cwd // empty'); dir=${dir:-${CLAUDE_PROJECT_DIR:-$PWD}}
-cd "$dir" 2>/dev/null || exit 0
-git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0
-
 block() { jq -n --arg r "$1" '{decision:"block",reason:$r}'; exit 0; }
+
+if [ -n "${KOLIZ_BASE_SHA:-}" ]; then
+  # In the sandbox there is always a repository to judge: the project, wherever the agent has moved to.
+  dir=${CLAUDE_PROJECT_DIR:-$dir}
+  cd "$dir" 2>/dev/null && [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] \
+    || block "koliz-gate: $dir is not a git work tree that can be read, so the changes cannot be verified. Ask the user."
+else
+  cd "$dir" 2>/dev/null || exit 0
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0
+fi
+
+top=$(git rev-parse --show-toplevel)
 
 # The trusted baseline. KOLIZ_BASE_SHA is the commit the sandbox session started from: run.sh
 # sets it in the container's environment, which the agent's own shell commands cannot change
 # for this hook. Otherwise it is the remote default branch, else HEAD (see Phase 2).
 if [ -n "${KOLIZ_BASE_SHA:-}" ]; then
-  git rev-parse -q --verify "$KOLIZ_BASE_SHA^{commit}" >/dev/null 2>&1 \
+  # A tree is enough: run.sh passes the empty tree for a repository without commits.
+  git rev-parse -q --verify "$KOLIZ_BASE_SHA^{tree}" >/dev/null 2>&1 \
     || block "koliz-gate: the session's start commit ($KOLIZ_BASE_SHA) is missing, so the changes cannot be verified. Ask the user."
   base=$KOLIZ_BASE_SHA
 else
@@ -35,7 +47,7 @@ fi
 # Committed work counts too, otherwise committing everything would skip the gate. Compare with
 # the merge base, so commits that only the baseline has are not taken for the agent's.
 committed=""
-if [ -n "$base" ]; then
+if [ -n "$base" ] && git rev-parse -q --verify HEAD >/dev/null 2>&1; then
   fork=$(git merge-base "$base" HEAD 2>/dev/null) || fork=$base
   committed=$(git diff --name-only -z -M "$fork" HEAD -- | while IFS= read -r -d '' p; do printf '%s\n' "$p"; done
     exit "${PIPESTATUS[0]}") \
@@ -57,14 +69,26 @@ changed=$(git status --porcelain=v2 -z -uall | while IFS= read -r -d '' entry; d
     u) printf '%s\n' "${entry#* * * * * * * * * * }" ;;       # u XY sub m1 m2 m3 mW h1 h2 h3 path
     '?') printf '%s\n' "${entry:2}" ;;
   esac
-done)
+done
+  exit "${PIPESTATUS[0]}") || block "koliz-gate: git status failed, so the changes cannot be verified. Ask the user."
+# git status skips files flagged assume-unchanged (lower case) or skip-worktree (S), so an edit to one is
+# invisible. A sparse checkout also sets S, but on files that are not there. Only source files matter here;
+# Phase 2 covers check definitions.
+srcre='\.(ts|tsx|js|jsx|mjs|py|go|rs|java|rb|php|c|cc|cpp|cs|kt|swift)$'
+flagged=$(git ls-files -v -z --full-name ":/" | while IFS= read -r -d '' entry; do
+  case ${entry:0:1} in [[:lower:]]|S) [[ ${entry:2} =~ $srcre && -e $top/${entry:2} ]] && printf '%s ' "${entry:2}" ;; esac
+done
+  exit "${PIPESTATUS[0]}") || block "koliz-gate: git ls-files failed, so the changes cannot be verified. Ask the user."
+[ -n "$flagged" ] && block "koliz-gate: skip-worktree or assume-unchanged hides changes to: ${flagged% }. Clear it (git update-index --no-skip-worktree --no-assume-unchanged <file>) or ask the user."
 [ -n "$committed" ] && changed="$changed
 $committed"
 [ -z "$changed" ] && exit 0
 testre='(^|/)(tests?|__tests__|spec|e2e)(/|$)|\.(test|spec)\.|(^|/)test_[^/]*\.py$|_test\.(go|py)$'
-src=$(printf '%s\n' "$changed" | grep -E '\.(ts|tsx|js|jsx|mjs|py|go|rs|java|rb|php|c|cc|cpp|cs|kt|swift)$' | grep -vE "$testre")
+src=$(printf '%s\n' "$changed" | grep -E "$srcre" | grep -vE "$testre")
 [ -z "$src" ] && exit 0
-tests=$(printf '%s\n' "$changed" | grep -E "$testre")
+# A deleted test is a changed path too, but not a written one.
+tests=$(printf '%s\n' "$changed" | grep -E "$testre" | while IFS= read -r p; do
+  [ -e "$top/$p" ] && printf '%s\n' "$p"; done)
 
 # ---- Phase 1: tests must be written for each category
 missing=""
