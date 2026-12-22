@@ -266,6 +266,27 @@ class TestCommandRules(unittest.TestCase):
             with self.subTest(refused=command):
                 self.assertTrue(test_integrity.check_command_intent(command, root=self.root))
 
+    def test_a_commit_trailer_is_no_redirect(self):
+        trailer = "Co-Authored-By: Claude <noreply@anthropic.com>"
+        for command in (f'git add app.py tests/test_app.py && git commit -m "Work\n\n{trailer}"',
+                        f'git add tests && git commit -m "Work\n\n{trailer}\nSession: x" && git status',
+                        f"git add tests && git commit -F - <<'EOF'\nWork\n\n{trailer}\nEOF"):
+            with self.subTest(command=command):
+                self.assertIsNone(test_integrity.check_command_intent(command))
+        for command in ("cat <a@b.c> tests/test_app.py", "cat <a@b.c>tests/test_app.py", 'cat <a@b.c>"tests/test_app.py"',
+                        "cat <a@b.c>\\\ntests/test_app.py", "cat <a@b.c>$PWD/tests/test_app.py", "cat <a@b.c>&tests/test_app.py",
+                        f'rm tests/test_app.py; git commit -m "{trailer}"', f"git commit -m '{trailer}\n' && rm tests/test_app.py",
+                        f"cat > tests/test_app.py <<'EOF'\n{trailer}\nEOF", f'echo "{trailer}\n" | tee tests/test_app.py'):
+            with self.subTest(command=command):
+                self.assertIsNotNone(test_integrity.check_command_intent(command))
+
+    def test_operators_that_touch_do_not_hide_a_write(self):
+        for command in ("( cp x tests/test_app.py ); ls", "(cp x tests/test_app.py)&& ls", "ls;(cp x tests/test_app.py);ls",
+                        "((cp x tests/test_app.py));ls", "(ln -sf /dev/null tests/test_app.py)|cat", "(ls);(cp x tests/test_app.py);ls"):
+            with self.subTest(command=command):
+                self.assertIsNotNone(test_integrity.check_command_intent(command, root=self.root))
+        self.assertIsNone(test_integrity.check_command_intent("( cd tests && ls ); (git add tests/test_app.py); ls", root=self.root))
+
     def test_deleting_a_test_file_is_refused(self):
         self.assertTrue(test_integrity.check_command_intent("rm -f tests/test_app.py", root=self.root))
         self.assertIsNone(test_integrity.check_command_intent("python3 -m unittest", root=self.root))

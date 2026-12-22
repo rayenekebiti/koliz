@@ -129,7 +129,10 @@ def evaluate_pretool(event: dict) -> str | None:
         if _POLICY_NAME in command.casefold() and not _READ_ONLY_RE.match(command):
             return _POLICY_MSG
         ti = _load_test_integrity()
-        return ti.check_command_intent(command, root=cwd)
+        reason = ti.check_command_intent(command, root=cwd)
+        if reason and "test/config" in reason:
+            reason += " (create or change test files with the Write or Edit tool, which checks the change)"
+        return reason
 
     if tool_name in _FILE_EDIT_TOOLS:
         file_path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""

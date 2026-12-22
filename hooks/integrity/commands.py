@@ -854,6 +854,17 @@ def _split_shell_subcommands_with_ops(command_text: str) -> tuple[list[list[str]
     return groups, seps, pending_sep
 
 
+def _split_at_joined_operators(tokens: list[str]) -> list[list[str]]:
+    """The commands in ``tokens`` if some words are only operators (``);``), else nothing."""
+    parts: list[list[str]] = [[]]
+    for tok in tokens:
+        if re.fullmatch(r"[;&|()\n]+", tok):
+            parts.append([])
+        else:
+            parts[-1].append(tok)
+    return [part for part in parts if part] if len(parts) > 1 else []
+
+
 def _split_shell_subcommands(command_text: str) -> list[list[str]]:
     groups, _, _ = _split_shell_subcommands_with_ops(command_text)
     return groups
@@ -1133,6 +1144,10 @@ _HARMLESS_REDIRECT_RE = re.compile(
     r"(?:\d*>&\d|(?:\d+|&)?>{1,2}\s*/dev/null)"
     r"(?=[\"'`](?:[\s;&|)]|$)|[ \t]*(?:[;&|)<>\n]|\d+[<>]|$))")
 
+# The ">" of "Name <user@host>" at the end of a line, as in a commit trailer. It cannot be a redirect there: a
+# shell rejects ">" without a target on the same line. Followed by anything else, it could be one.
+_ADDRESS_END_RE = re.compile(r"(?<=[ \t])(<[\w.+-]+@[\w.-]+)>(?=\n|\"?\Z)")
+
 
 def _without_redirects(tokens: list[str]) -> list[str]:
     """The command itself: a redirect can stand before its name (``>/dev/null rm x``)."""
@@ -1166,7 +1181,8 @@ def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str 
     except ValueError as exc:
         return f"unparseable shell command (fail-closed): {exc}"
 
-    for sub in subcommands:
+    # shlex reads operators that touch, as in "( rm x ); ls", as one word. Check the parts between them as well.
+    for sub in subcommands + [part for sub in subcommands for part in _split_at_joined_operators(sub)]:
         for idx, tok in enumerate(sub):
             if tok in {">", ">>", "<", ">&"} and idx + 1 < len(sub):
                 if _targets_test_or_config(sub[idx + 1], root):
@@ -1186,8 +1202,8 @@ def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str 
             return err
 
     # 3. Regex fallback for shell mutations targeting test/config files.
-    # "2>&1" and "2>/dev/null" write to no file, so they do not make a command a mutation.
-    if _SHELL_MUTATION_CMD_RE.search(_HARMLESS_REDIRECT_RE.sub(" ", command_text)):
+    # "2>&1", "2>/dev/null" and an address in a commit trailer write to no file, so they are no mutation.
+    if _SHELL_MUTATION_CMD_RE.search(_HARMLESS_REDIRECT_RE.sub(" ", _ADDRESS_END_RE.sub(r"\1", command_text))):
         for tok in tokens:
             cleaned = re.sub(r"^(?:\d+|&)?[<>]+", "", tok.strip("\"'")).lstrip("<>")
             if _targets_test_or_config(cleaned, root):

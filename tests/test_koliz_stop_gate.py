@@ -361,6 +361,30 @@ class PhaseTwoIntegration(unittest.TestCase):
         self.assertIn("check definitions differ", reason)
         self.assertIn("merge the change into the default branch", reason[-900:])
 
+    def test_a_tools_cache_folder_is_no_changed_definition_but_other_ignore_files_are(self):
+        root = make_repo({"Makefile": makefile(), ".gitignore": ".*_cache/\n"})
+        add_change(root)
+        write(root, ".pytest_cache/.gitignore", "# Created by pytest automatically.\n*\n")
+        write(root, "pkg/.ruff_cache/.gitignore", "# Automatically created by ruff.\n*\n")
+        self.assertIsNone(gate(root))
+        for path, text in ((".pytest_cache/.gitignore", "*\n!../x\n"), ("pkg/.gitignore", "*\n"), (".pytest_cache/conftest.py", "x = 1\n")):
+            with self.subTest(path=path):
+                write(root, path, text)
+                self.assertIn("check definitions differ", gate(root))
+                write(root, ".pytest_cache/.gitignore", "*\n")
+                if path != ".pytest_cache/.gitignore":
+                    os.unlink(os.path.join(root, path))
+
+    def test_in_the_sandbox_uncommitted_work_blocks_once_the_checks_pass(self):
+        root = make_repo({"Makefile": makefile()})
+        start = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
+        add_change(root)
+        self.assertIsNone(gate(root))
+        self.assertIn("not committed", gate(root, env={"KOLIZ_BASE_SHA": start}))
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "work")
+        self.assertIsNone(gate(root, env={"KOLIZ_BASE_SHA": start}))
+
     def test_second_stop_is_silent_once_everything_passes(self):
         root = make_repo({"Makefile": makefile()})
         add_change(root)

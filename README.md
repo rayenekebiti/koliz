@@ -97,7 +97,8 @@ When the agent tries to finish in a git repository where source files changed (u
    **Known limit:** without a remote or `KOLIZ_BASE_SHA`, the gate cannot see committed work. It also judges only the branch that is checked out when the agent stops.
 
    **Known limit:** outside the sandbox, the baseline comes from local refs. An agent with shell access could rewrite them with `git update-ref` or `git remote set-url`. Pair the gate with a guard that denies those commands, or pin the baseline outside the agent's reach.
-4. Treats check output as untrusted. The block reason carries only an excerpt, with ANSI and control characters stripped, the last 40 lines, at most 4000 bytes, wrapped in `<<<untrusted check output>>>` markers. The full output goes to a private (0600) `mktemp` log, whose path is in the reason.
+4. In the sandbox, blocks once more if everything passes but work is left uncommitted, because only commits are judged.
+5. Treats check output as untrusted. The block reason carries only an excerpt, with ANSI and control characters stripped, the last 40 lines, at most 4000 bytes, wrapped in `<<<untrusted check output>>>` markers. The full output goes to a private (0600) `mktemp` log, whose path is in the reason.
 
 It does nothing when no source file changed or outside a git repository. It blocks once per stop, so it cannot loop: on the next attempt in a row (`stop_hook_active`) it runs everything again and lets the agent stop either way, but if anything still fails it shows you `koliz-gate: NOT VERIFIED. Do not merge this as it is.` and what failed. Without `jq` it does the same and says so.
 
