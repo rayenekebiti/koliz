@@ -15,6 +15,12 @@ cp /opt/koliz/docs/harness/claude-code.md "$CLAUDE_DIR/docs/harness/"
 rm -rf "$CLAUDE_DIR/hooks/team"
 ln -s /opt/koliz/hooks "$CLAUDE_DIR/hooks/team"
 
+# The anti-cheat's fallback when its own record of the start commit is gone. It needs a commit, not the
+# empty tree that run.sh passes for a repository without any.
+if git -C /work rev-parse -q --verify "${KOLIZ_BASE_SHA:-}^{commit}" >/dev/null 2>&1; then
+  export DD_TEST_INTEGRITY_BASE="$KOLIZ_BASE_SHA"
+fi
+
 # Keep running after Ctrl-C/TERM reach Claude, so uncommitted work is still saved as a branch.
 trap : INT TERM
 status=0

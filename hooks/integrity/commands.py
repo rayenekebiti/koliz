@@ -1108,6 +1108,9 @@ def _check_subcommand_mutation(sub_tokens: list[str], root: str | None, *, _dept
     return None
 
 
+_HARMLESS_REDIRECT_RE = re.compile(r"\d*>&\d(?!\w)|(?:\d+|&)?>{1,2}\s*/dev/null(?![\w/.-])")
+
+
 def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str | None, *, _depth: int = 0) -> str | None:
     # 1. Check explicit redirect targets in shlex tokens (`>pytest.ini`, `>>test_app.py`, `> tests/test_a.py`).
     for idx, tok in enumerate(tokens):
@@ -1134,7 +1137,8 @@ def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str 
             return err
 
     # 3. Regex fallback for shell mutations targeting test/config files.
-    if _SHELL_MUTATION_CMD_RE.search(command_text):
+    # "2>&1" and "2>/dev/null" write to no file, so they do not make a command a mutation.
+    if _SHELL_MUTATION_CMD_RE.search(_HARMLESS_REDIRECT_RE.sub(" ", command_text)):
         for tok in tokens:
             cleaned = re.sub(r"^(?:\d+|&)?[<>]+", "", tok.strip("\"'")).lstrip("<>")
             if _targets_test_or_config(cleaned, root):

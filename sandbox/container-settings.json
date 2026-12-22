@@ -1,4 +1,5 @@
 {
+  "disableAllHooks": false,
   "hooks": {
     "SessionStart": [
       {
@@ -52,7 +53,7 @@
   },
   "permissions": {
     "defaultMode": "default",
-    "disableBypassPermissionsMode": true,
+    "disableBypassPermissionsMode": "disable",
     "blockWritesOutsideWorkingDirectories": true
   },
   "sandbox": {

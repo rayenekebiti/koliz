@@ -1,3 +1,5 @@
+import json
+import shutil
 import os
 from pathlib import Path
 import re
@@ -405,11 +407,11 @@ class SnapshotTest(unittest.TestCase):
 class EntrypointTest(unittest.TestCase):
     """The entrypoint with /opt, /etc and /usr/local/bin moved into a temporary folder and a fake ``claude``."""
 
-    def run_entrypoint(self, base):
+    def run_entrypoint(self, base, **extra):
         home = base / "home"
         script = (ROOT / "sandbox" / "entrypoint.sh").read_text().replace("/opt/koliz", str(ROOT)).replace(
-            "/usr/local/bin/koliz-snapshot", "true")
-        env = {**os.environ, "HOME": str(home), "PATH": f"{base / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+            "/usr/local/bin/koliz-snapshot", "true").replace("git -C /work", f"git -C {base}")
+        env = {**os.environ, "HOME": str(home), "PATH": f"{base / 'bin'}{os.pathsep}{os.environ['PATH']}", **extra}
         result = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
@@ -428,6 +430,36 @@ class EntrypointTest(unittest.TestCase):
                 self.assertIn("--agent koliz", self.run_entrypoint(base))
                 self.assertEqual(left.resolve(), ROOT / "hooks")
                 self.assertTrue(os.access(left / "koliz_stop_gate.sh", os.X_OK))
+
+    def test_anti_cheat_falls_back_to_the_start_commit_when_there_is_one(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            (base / "bin").mkdir()
+            (base / "bin/claude").write_text('#!/bin/sh\necho "base=${DD_TEST_INTEGRITY_BASE-unset}"\n')
+            (base / "bin/claude").chmod(0o755)
+            subprocess.run(["git", "init", "-q", str(base)], check=True)
+            empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+            self.assertIn("base=unset", self.run_entrypoint(base, KOLIZ_BASE_SHA=empty_tree))
+            subprocess.run(["git", "-C", str(base), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                            "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+            head = subprocess.check_output(["git", "-C", str(base), "rev-parse", "HEAD"], text=True).strip()
+            self.assertIn(f"base={head}", self.run_entrypoint(base, KOLIZ_BASE_SHA=head))
+
+    def test_settings_have_the_values_claude_code_accepts(self):
+        settings = json.loads((ROOT / "sandbox/container-settings.json").read_text())
+        # Claude Code rejects the whole file, hooks included, over one invalid value.
+        self.assertEqual(settings["permissions"]["disableBypassPermissionsMode"], "disable")
+        self.assertIs(settings["disableAllHooks"], False)  # so that a project's settings cannot turn them off
+
+    @unittest.skipUnless(shutil.which("claude"), "needs Claude Code")
+    def test_claude_code_loads_the_settings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env = {"PATH": os.environ["PATH"], "HOME": temp, "ANTHROPIC_API_KEY": "dummy", "CLAUDE_CODE_MAX_RETRIES": "0",
+                   "ANTHROPIC_BASE_URL": "http://127.0.0.1:9"}  # nothing listens there
+            done = subprocess.run(["claude", "-p", "hi", "--settings", str(ROOT / "sandbox/container-settings.json")],
+                                  env=env, cwd=temp, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            self.assertNotIn("did not load", done.stdout + done.stderr)
+            self.assertNotIn("Invalid value", done.stdout + done.stderr)
 
     def test_skills_are_installed_where_their_links_resolve(self):
         with tempfile.TemporaryDirectory() as temp:

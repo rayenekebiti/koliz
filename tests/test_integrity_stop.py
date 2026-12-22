@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -167,6 +168,15 @@ class StopHookTest(unittest.TestCase):
         output = self.run_registered("Stop")
         self.assertEqual(self.rules(output), {"deleted_test"})
 
+    def test_sandbox_deleting_the_anti_cheats_record_does_not_hide_a_change(self):
+        self.env["DD_TEST_INTEGRITY_BASE"] = subprocess.check_output(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip()  # as entrypoint.sh sets it
+        self.run_registered("SessionStart")
+        self.write("tests/test_app.py", ONE_CHECK)
+        self.commit()
+        shutil.rmtree(self.env["KOLIZ_INTEGRITY_DIR"])
+        self.assertEqual(self.rules(self.run_registered("Stop")), {"deleted_test"})
+
     def test_sandbox_a_test_run_is_recorded(self):
         self.run_registered("SessionStart")
         self.write("app.py", "x = 1\n")
@@ -198,6 +208,18 @@ class TestCommandRules(unittest.TestCase):
         for command in (["true"], ["sh", "-c", "pytest"], ["pytest", "-k", "test_add"], ["pytest", "||", "true"]):
             with self.subTest(command=command):
                 self.assertFalse(test_integrity.validate_test_command(command, self.root)["ok"])
+
+    def test_harmless_redirects_are_allowed_and_real_writes_are_not(self):
+        for command in ("npm test 2>&1 | tail -5", "python3 -m pytest tests/ 2>&1 | tail -20", "ls tests 2>/dev/null",
+                        "git add tests && git commit -m x 2>&1 | tail -3", "grep -r x tests &>/dev/null"):
+            with self.subTest(allowed=command):
+                self.assertIsNone(test_integrity.check_command_intent(command, root=self.root))
+        for command in ("echo x > tests/test_app.py", "echo x >> tests/test_app.py 2>&1", "rm tests/test_app.py 2>/dev/null",
+                        "cp /dev/null tests/test_app.py", "echo x 2>&1 > tests/test_app.py", "cat x >/dev/null/../../tests/test_app.py",
+                        "echo x | tee tests/test_app.py >/dev/null", "echo x &> tests/test_app.py", "sed -i s/2/1/ tests/test_app.py 2>&1",
+                        "echo x >& tests/test_app.py"):
+            with self.subTest(refused=command):
+                self.assertTrue(test_integrity.check_command_intent(command, root=self.root))
 
     def test_deleting_a_test_file_is_refused(self):
         self.assertTrue(test_integrity.check_command_intent("rm -f tests/test_app.py", root=self.root))
