@@ -9,7 +9,12 @@ import urllib.error
 import urllib.request
 import warnings
 
-from tests.mocks import FakeBinDir, MockLangfuseServer, TempGitRepo
+from tests.mocks import FakeBinDir, TempGitRepo
+
+try:
+    from tests.mocks import MockLangfuseServer
+except ImportError:  # not in this repository: only the tests that use it fail
+    MockLangfuseServer = None
 
 
 class MockLangfuseServerTests(unittest.TestCase):
